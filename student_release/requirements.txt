@@ -8,3 +8,10 @@ tokenizers
 sentencepiece
 numpy
 tqdm
+
+# 以下为本提交（student_engine.py -> qwen 包）自身需要的额外依赖，非课程原始要求：
+# CUDA-only, 可选：qwen/paged_attention.py 的真实 paged decode kernel 依赖 triton；
+# 缺失时会自动退回到 PyTorch gather 版 reference 实现（正确但非零拷贝）。
+# 官方兼容性标注为 compute capability 8.0+，但在 RTX 2080 Ti (sm_75) 上以
+# triton==3.4.0 实测通过（数值上与 reference 路径在 fp16 精度内一致）。
+triton==3.4.0; platform_system == "Linux"

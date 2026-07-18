@@ -2,6 +2,7 @@ from dataclasses import dataclass
 
 import torch
 
+from .block_manager import BlockTable
 from .model import QwenForCausalLM
 
 
@@ -41,18 +42,10 @@ def _sample_next_token(logits: torch.Tensor, params: SamplingParams) -> torch.Te
     return torch.multinomial(probs, num_samples=1).squeeze(-1)
 
 
-def _build_prefill_mask(pad_mask: torch.Tensor, device, dtype) -> torch.Tensor:
-    """pad_mask: (batch, seq) with 1 for real tokens, 0 for left-padding.
-    Returns an additive attention bias of shape (batch, 1, seq, seq): causal + padding.
-    """
-    bsz, seq_len = pad_mask.shape
-    causal = torch.tril(torch.ones(seq_len, seq_len, dtype=torch.bool, device=device))
-    causal = causal.unsqueeze(0).expand(bsz, -1, -1)
-    key_visible = pad_mask.bool().unsqueeze(1).expand(-1, seq_len, -1)
-    allowed = causal & key_visible
-    bias = torch.zeros(bsz, 1, seq_len, seq_len, dtype=dtype, device=device)
-    bias.masked_fill_(~allowed.unsqueeze(1), float("-inf"))
-    return bias
+def _estimate_num_blocks(prompt_lens: list[int], max_new_tokens: int, block_size: int) -> int:
+    total_tokens = sum(plen + max_new_tokens for plen in prompt_lens)
+    safety_margin_blocks = len(prompt_lens) + 8  # partial last block per sequence, plus slack
+    return (total_tokens + block_size - 1) // block_size + safety_margin_blocks
 
 
 @torch.inference_mode()
@@ -62,67 +55,76 @@ def generate(
     prompts: list[str],
     params: SamplingParams | None = None,
     device: str = "cpu",
+    block_size: int = 16,
 ) -> list[str]:
-    """Batched autoregressive generation with KV caching and left-padding."""
+    """Per-sequence paged-KV-cache generation: prefill runs one sequence at a
+    time (no padding needed -- each sequence keeps its own true length), then
+    all still-active sequences step together in a batched paged decode loop.
+    """
     params = params or SamplingParams()
     dtype = next(model.parameters()).dtype
 
-    encoded = [tokenizer.encode(p) for p in prompts]
-    max_len = max(len(ids) for ids in encoded)
-    pad_id = tokenizer.pad_token_id
+    prompt_ids = [tokenizer.encode(p) for p in prompts]
+    pool = model.new_block_pool(
+        num_blocks=_estimate_num_blocks([len(ids) for ids in prompt_ids], params.max_new_tokens, block_size),
+        block_size=block_size,
+        dtype=dtype,
+        device=device,
+    )
 
-    input_ids = torch.full((len(prompts), max_len), pad_id, dtype=torch.long)
-    pad_mask = torch.zeros((len(prompts), max_len), dtype=torch.long)
-    for i, ids in enumerate(encoded):
-        input_ids[i, max_len - len(ids):] = torch.tensor(ids, dtype=torch.long)
-        pad_mask[i, max_len - len(ids):] = 1
-    input_ids = input_ids.to(device)
-    pad_mask = pad_mask.to(device)
+    tables: list[BlockTable] = [BlockTable(block_size) for _ in prompt_ids]
+    generated_tokens: list[list[int]] = [[] for _ in prompt_ids]
+    next_tokens: list[torch.Tensor] = [None] * len(prompt_ids)  # type: ignore[list-item]
 
-    # position_ids account for left-padding so RoPE aligns with real tokens
-    positions = (pad_mask.cumsum(dim=-1) - 1).clamp(min=0)
+    # Prefill: one sequence at a time, no padding, true length RoPE positions.
+    for i, ids in enumerate(prompt_ids):
+        table = tables[i]
+        table.reserve(pool, len(ids))
+        input_ids = torch.tensor([ids], dtype=torch.long, device=device)
+        positions = torch.arange(len(ids), device=device).unsqueeze(0)
+        logits = model(input_ids, positions, "prefill", pool, [table], last_only=True)
+        table.length = len(ids)
+        next_token = _sample_next_token(logits[:, -1, :], params)
+        next_tokens[i] = next_token
+        generated_tokens[i].append(int(next_token.item()))
 
-    caches = model.new_caches()
-    attn_bias = _build_prefill_mask(pad_mask, device, dtype)
-    logits = model(input_ids, positions, attn_bias, caches, last_only=True)
-    next_token = _sample_next_token(logits[:, -1, :], params)
+    # Decode: batch every still-active sequence together each step.
+    eos_ids = set(tokenizer.eos_token_ids)
+    active = list(range(len(prompt_ids)))
 
-    finished = torch.zeros(len(prompts), dtype=torch.bool, device=device)
-    generated = [next_token]
-    eos_ids = torch.tensor(sorted(tokenizer.eos_token_ids), device=device)
-
-    cur_positions = positions[:, -1] + 1
     for _ in range(params.max_new_tokens - 1):
         if not params.ignore_eos:
-            finished = finished | torch.isin(next_token, eos_ids)
-            if bool(finished.all()):
-                break
+            active = [i for i in active if generated_tokens[i][-1] not in eos_ids]
+        if not active:
+            break
 
-        cur_positions = cur_positions + 1
-        # KV cache already holds all previous keys (real + padding); padding
-        # keys are masked out permanently via pad_mask below.
-        total_len = caches[0].length + 1
-        step_mask = torch.cat([pad_mask, torch.ones(len(prompts), 1, dtype=torch.long, device=device)], dim=1)
-        pad_mask = step_mask
-        bias = torch.zeros(len(prompts), 1, 1, total_len, dtype=dtype, device=device)
-        bias.masked_fill_(~pad_mask.bool().unsqueeze(1).unsqueeze(1), float("-inf"))
+        step_tables = [tables[i] for i in active]
+        for table in step_tables:
+            table.reserve(pool, 1)
 
-        logits = model(next_token.unsqueeze(1), cur_positions.unsqueeze(1), bias, caches)
-        next_token = _sample_next_token(logits[:, -1, :], params)
-        if not params.ignore_eos:
-            next_token = torch.where(finished, torch.full_like(next_token, pad_id), next_token)
-        generated.append(next_token)
+        input_ids = torch.cat([next_tokens[i] for i in active]).unsqueeze(1)
+        positions = torch.tensor([tables[i].length for i in active], device=device).unsqueeze(1)
+        logits = model(input_ids, positions, "decode", pool, step_tables, last_only=True)
+        for table in step_tables:
+            table.length += 1
 
-    gen_tokens = torch.stack(generated, dim=1).tolist()
+        sampled = _sample_next_token(logits[:, -1, :], params)
+        for j, i in enumerate(active):
+            next_tokens[i] = sampled[j : j + 1]
+            generated_tokens[i].append(int(sampled[j].item()))
+
     outputs = []
-    for i, toks in enumerate(gen_tokens):
+    for i, toks in enumerate(generated_tokens):
         if params.ignore_eos:
             outputs.append(tokenizer.decode(toks))
             continue
         trimmed = []
         for t in toks:
-            if t in tokenizer.eos_token_ids:
+            if t in eos_ids:
                 break
             trimmed.append(t)
         outputs.append(tokenizer.decode(trimmed))
+
+    for table in tables:
+        pool.free(table.block_ids)
     return outputs

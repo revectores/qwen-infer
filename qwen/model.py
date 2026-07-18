@@ -2,7 +2,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from .block_manager import BlockPool, BlockTable
 from .config import QwenConfig
+from .paged_attention import paged_attention_decode
 
 
 class RMSNorm(nn.Module):
@@ -50,40 +52,58 @@ def apply_rotary_pos_emb(q, k, cos, sin):
     return q_embed, k_embed
 
 
-class KVCache:
-    """Holds growing key/value tensors for a single decoder layer."""
-
-    def __init__(self):
-        self.k: torch.Tensor | None = None
-        self.v: torch.Tensor | None = None
-
-    def update(self, k: torch.Tensor, v: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        if self.k is None:
-            self.k, self.v = k, v
-        else:
-            self.k = torch.cat([self.k, k], dim=2)
-            self.v = torch.cat([self.v, v], dim=2)
-        return self.k, self.v
-
-    @property
-    def length(self) -> int:
-        return 0 if self.k is None else self.k.shape[2]
-
-
 class Attention(nn.Module):
-    def __init__(self, config: QwenConfig):
+    """Attention with a real paged KV cache.
+
+    Prefill (mode="prefill"): a single fresh sequence (batch=1) is processed
+    with ordinary causal SDPA over its own just-computed K/V, which are then
+    written into the sequence's newly-allocated blocks in one vectorized
+    scatter (plus one small write for a partial trailing block) -- not a
+    Python loop per block.
+
+    Decode (mode="decode"): one new token per active sequence in the batch.
+    The new K/V are written into each sequence's current block, then
+    attention is computed by `paged_attention_decode`, which reads every
+    sequence's blocks directly from the shared pool via its block table --
+    blocks are not gathered into one contiguous per-sequence tensor first
+    (on CUDA; the non-CUDA fallback does gather, since SDPA requires it).
+    """
+
+    def __init__(self, config: QwenConfig, layer_idx: int):
         super().__init__()
+        self.layer_idx = layer_idx
         self.n_heads = config.num_attention_heads
         self.n_kv_heads = config.num_key_value_heads
         self.head_dim = config.head_dim
         self.n_rep = self.n_heads // self.n_kv_heads
+        self.sm_scale = self.head_dim**-0.5
 
         self.q_proj = nn.Linear(config.hidden_size, self.n_heads * self.head_dim, bias=True)
         self.k_proj = nn.Linear(config.hidden_size, self.n_kv_heads * self.head_dim, bias=True)
         self.v_proj = nn.Linear(config.hidden_size, self.n_kv_heads * self.head_dim, bias=True)
         self.o_proj = nn.Linear(self.n_heads * self.head_dim, config.hidden_size, bias=False)
 
-    def forward(self, x, cos, sin, attention_mask, cache: KVCache | None):
+    def _write_prefill(self, pool: BlockPool, table: BlockTable, k: torch.Tensor, v: torch.Tensor) -> None:
+        # k, v: (seq_len, n_kv_heads, head_dim); table.length == 0, table.block_ids all freshly allocated.
+        seq_len = k.shape[0]
+        block_size = pool.block_size
+        n_full = seq_len // block_size
+        rem = seq_len % block_size
+        if n_full > 0:
+            ids = torch.tensor(table.block_ids[:n_full], dtype=torch.long, device=k.device)
+            k_blocks = k[: n_full * block_size].reshape(n_full, block_size, -1, self.head_dim)
+            v_blocks = v[: n_full * block_size].reshape(n_full, block_size, -1, self.head_dim)
+            pool.write_blocks(self.layer_idx, ids, k_blocks, v_blocks)
+        if rem > 0:
+            pool.write(self.layer_idx, table.block_ids[n_full], 0, k[n_full * block_size :], v[n_full * block_size :])
+
+    def _write_decode(self, pool: BlockPool, tables: list[BlockTable], k: torch.Tensor, v: torch.Tensor) -> None:
+        # k, v: (batch, n_kv_heads, 1, head_dim), one new token per sequence.
+        for i, table in enumerate(tables):
+            block_id, offset, _ = table.write_slices(1)[0]
+            pool.write(self.layer_idx, block_id, offset, k[i].transpose(0, 1), v[i].transpose(0, 1))
+
+    def forward(self, x, cos, sin, mode, pool: BlockPool, block_tables: list[BlockTable], decode_ctx=None):
         bsz, seq_len, _ = x.shape
 
         q = self.q_proj(x).view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
@@ -92,15 +112,26 @@ class Attention(nn.Module):
 
         q, k = apply_rotary_pos_emb(q, k, cos, sin)
 
-        if cache is not None:
-            k, v = cache.update(k, v)
-
-        # Expand KV heads to match query heads (grouped-query attention)
-        k = k.repeat_interleave(self.n_rep, dim=1)
-        v = v.repeat_interleave(self.n_rep, dim=1)
-
-        out = F.scaled_dot_product_attention(q, k, v, attn_mask=attention_mask)
-        out = out.transpose(1, 2).contiguous().view(bsz, seq_len, -1)
+        if mode == "prefill":
+            self._write_prefill(pool, block_tables[0], k[0].transpose(0, 1), v[0].transpose(0, 1))
+            k_attn = k.repeat_interleave(self.n_rep, dim=1)
+            v_attn = v.repeat_interleave(self.n_rep, dim=1)
+            out = F.scaled_dot_product_attention(q, k_attn, v_attn, is_causal=True)
+            out = out.transpose(1, 2).contiguous().view(bsz, seq_len, -1)
+        else:
+            self._write_decode(pool, block_tables, k, v)
+            block_tables_tensor, lengths_tensor = decode_ctx
+            out = paged_attention_decode(
+                q[:, :, 0, :],
+                pool.k_pool[self.layer_idx],
+                pool.v_pool[self.layer_idx],
+                block_tables_tensor,
+                lengths_tensor,
+                pool.block_size,
+                self.n_rep,
+                self.sm_scale,
+            )
+            out = out.view(bsz, 1, -1)
         return self.o_proj(out)
 
 
@@ -116,15 +147,15 @@ class MLP(nn.Module):
 
 
 class DecoderLayer(nn.Module):
-    def __init__(self, config: QwenConfig):
+    def __init__(self, config: QwenConfig, layer_idx: int):
         super().__init__()
-        self.self_attn = Attention(config)
+        self.self_attn = Attention(config, layer_idx)
         self.mlp = MLP(config)
         self.input_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
 
-    def forward(self, x, cos, sin, attention_mask, cache: KVCache | None):
-        x = x + self.self_attn(self.input_layernorm(x), cos, sin, attention_mask, cache)
+    def forward(self, x, cos, sin, mode, pool: BlockPool, block_tables: list[BlockTable], decode_ctx=None):
+        x = x + self.self_attn(self.input_layernorm(x), cos, sin, mode, pool, block_tables, decode_ctx)
         x = x + self.mlp(self.post_attention_layernorm(x))
         return x
 
@@ -134,16 +165,27 @@ class QwenModel(nn.Module):
         super().__init__()
         self.config = config
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
-        self.layers = nn.ModuleList([DecoderLayer(config) for _ in range(config.num_hidden_layers)])
+        self.layers = nn.ModuleList([DecoderLayer(config, i) for i in range(config.num_hidden_layers)])
         self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.rotary_emb = RotaryEmbedding(config.head_dim, config.rope_theta, config.max_position_embeddings)
 
-    def forward(self, input_ids, positions, attention_mask, caches: list[KVCache] | None):
+    def forward(self, input_ids, positions, mode: str, pool: BlockPool, block_tables: list[BlockTable]):
         x = self.embed_tokens(input_ids)
         cos, sin = self.rotary_emb(positions, x.device, x.dtype)
-        for i, layer in enumerate(self.layers):
-            cache = None if caches is None else caches[i]
-            x = layer(x, cos, sin, attention_mask, cache)
+
+        decode_ctx = None
+        if mode == "decode":
+            max_blocks = max(len(t.block_ids) for t in block_tables)
+            block_tables_tensor = torch.tensor(
+                [t.block_ids + [0] * (max_blocks - len(t.block_ids)) for t in block_tables],
+                dtype=torch.long,
+                device=x.device,
+            )
+            lengths_tensor = torch.tensor([t.length + 1 for t in block_tables], dtype=torch.long, device=x.device)
+            decode_ctx = (block_tables_tensor, lengths_tensor)
+
+        for layer in self.layers:
+            x = layer(x, cos, sin, mode, pool, block_tables, decode_ctx)
         return self.norm(x)
 
 
@@ -157,8 +199,16 @@ class QwenForCausalLM(nn.Module):
         else:
             self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
 
-    def forward(self, input_ids, positions, attention_mask, caches: list[KVCache] | None = None, last_only: bool = False):
-        hidden = self.model(input_ids, positions, attention_mask, caches)
+    def forward(
+        self,
+        input_ids,
+        positions,
+        mode: str,
+        pool: BlockPool,
+        block_tables: list[BlockTable],
+        last_only: bool = False,
+    ):
+        hidden = self.model(input_ids, positions, mode, pool, block_tables)
         if last_only:
             hidden = hidden[:, -1:, :]
         if self.lm_head is None:
@@ -167,5 +217,13 @@ class QwenForCausalLM(nn.Module):
             logits = self.lm_head(hidden)
         return logits
 
-    def new_caches(self) -> list[KVCache]:
-        return [KVCache() for _ in range(self.config.num_hidden_layers)]
+    def new_block_pool(self, num_blocks: int, block_size: int = 16, dtype: torch.dtype | None = None, device: str = "cpu") -> BlockPool:
+        return BlockPool(
+            num_layers=self.config.num_hidden_layers,
+            n_kv_heads=self.config.num_key_value_heads,
+            head_dim=self.config.head_dim,
+            block_size=block_size,
+            num_blocks=num_blocks,
+            dtype=dtype or next(self.parameters()).dtype,
+            device=device,
+        )

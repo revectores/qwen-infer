@@ -4,7 +4,7 @@ import torch
 from transformers import AutoModelForCausalLM
 
 from qwen import QwenTokenizer, load_model
-from qwen.generate import _build_prefill_mask
+from qwen.block_manager import BlockTable
 
 
 def pick_device() -> str:
@@ -19,10 +19,11 @@ def pick_device() -> str:
 def get_our_logits(model, tokenizer, ids, device):
     input_ids = torch.tensor([ids], dtype=torch.long, device=device)
     positions = torch.arange(len(ids), device=device).unsqueeze(0)
-    pad_mask = torch.ones_like(input_ids)
-    bias = _build_prefill_mask(pad_mask, device, next(model.parameters()).dtype)
-    caches = model.new_caches()
-    logits = model(input_ids, positions, bias, caches)
+    pool = model.new_block_pool(num_blocks=(len(ids) // 16 + 2), device=device)
+    table = BlockTable(pool.block_size)
+    table.reserve(pool, len(ids))
+    logits = model(input_ids, positions, "prefill", pool, [table], last_only=False)
+    table.length = len(ids)
     return logits[0]  # (seq, vocab)
 
 

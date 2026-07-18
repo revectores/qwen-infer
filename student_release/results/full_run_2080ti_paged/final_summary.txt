@@ -1,0 +1,25 @@
+
+========================================================================
+INFERENCE OPTIMIZATION BENCHMARK RESULT
+========================================================================
+Score profile: vllm_reference_teacher_v7_component_tiered (full score speedup bar=1.60x)
+Model: ../models/Qwen2.5-0.5B-Instruct
+Runtime: host=autodl-container-22da11ad52-088ab4ae  gpu=NVIDIA GeForce RTX 2080 Ti  CUDA_VISIBLE_DEVICES=unset
+Config: device=cuda  dtype=float16  attn=sdpa  seed=0  local_files_only=True
+Workload: suites=long_context,decode_throughput,ttft_prefill,serving_schedule,mixed_serving,decode_cache_stress  limit=None  baseline=/root/autodl-tmp/qwen-infer/student_release/data/public_baseline_summary.json
+------------------------------------------------------------------------
+Long Context Correctness   28.50 / 30   partial=0.950  exact=0.933
+Decode TPS                 23.53 / 25   tps=193.3  speedup=0.86x  valid=1.000
+TTFT / Prefill Latency     16.49 / 20   avg=0.116s(0.31x)  p95=0.383s(0.16x)  buckets=4
+TTFT Breakdown             bucket_avg= 9.70/12  bucket_p95= 4.79/6  quality=2.00/2  valid=1.000
+Serving / Scheduling        9.57 / 15   tps=127.9  speedup=0.30x  p95=8.342s  iface=generate
+Runtime Robustness         10.00 / 10   runtime=1.000  valid=0.958
+Diagnostics                not scored   batch_scale=3.76x  mixed_tps=60.1(0.60x)  prefix_shared=0.64x  copy_prefix=0.063
+Cache/Memory Diagnostic    not scored   cache_tps=168.8(1.47x)  growth=0.00 MB/100tok  extra=1687 MB  cache_metric=peak_extra_fallback  cache_peak_saving=-208.6%
+Realism Guard: OK
+Component Tiering         raw=88.09  before_cap=88.09  full_bar=1.60x
+------------------------------------------------------------------------
+FINAL SCORE: 88.09 / 100   CAP: 100
+SERVER/GPU: host=autodl-container-22da11ad52-088ab4ae | gpu=NVIDIA GeForce RTX 2080 Ti | CUDA_VISIBLE_DEVICES=unset
+RUN CONFIG: model=../models/Qwen2.5-0.5B-Instruct | dtype=float16 | attn=sdpa | seed=0 | suites=long_context,decode_throughput,ttft_prefill,serving_schedule,mixed_serving,decode_cache_stress | limit=None
+========================================================================

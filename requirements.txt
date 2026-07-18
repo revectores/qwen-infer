@@ -4,3 +4,14 @@ tokenizers
 safetensors
 jinja2
 numpy
+# CUDA-only, optional: powers the real (non-fallback) paged-attention decode
+# kernel in qwen/paged_attention.py. Without it, decode silently falls back
+# to the PyTorch gather-based reference path (still correct, just slower,
+# and not the zero-copy scatter-read kernel). Officially validated for
+# compute capability 8.0+; empirically verified working and numerically
+# correct (matches the reference path to fp16 tolerance) on a real
+# RTX 2080 Ti (compute capability 7.5) with triton==3.4.0 -- pin this
+# version if you need Turing-generation GPU support, and re-verify with
+# qwen/paged_attention.py's _decode_triton vs _decode_reference if you
+# change it.
+triton==3.4.0; platform_system == "Linux"
