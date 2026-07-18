@@ -4,6 +4,7 @@ import torch.nn.functional as F
 
 from .block_manager import BlockPool, BlockTable
 from .config import QwenConfig
+from .flash_attention import flash_attention_prefill
 from .paged_attention import paged_attention_decode
 
 
@@ -114,22 +115,6 @@ class Attention(nn.Module):
         v = pool.v_pool[self.layer_idx][ids].reshape(prefix_len, -1, self.head_dim)
         return k, v
 
-    @staticmethod
-    def _staircase_mask(prefix_len: int, suffix_len: int, dtype, device) -> torch.Tensor:
-        """Additive bias so suffix query i (the (prefix_len+i)-th token
-        overall) attends to keys [0, prefix_len+i] inclusive -- ordinary
-        causal masking, just offset by an already-cached prefix. PyTorch's
-        is_causal=True does NOT do this for rectangular (L != S) inputs (it
-        top-left-aligns instead, verified empirically), so it's built
-        explicitly here rather than relying on that flag."""
-        total = prefix_len + suffix_len
-        row = torch.arange(suffix_len, device=device).unsqueeze(1)
-        col = torch.arange(total, device=device).unsqueeze(0)
-        allowed = col <= (prefix_len + row)
-        mask = torch.zeros(suffix_len, total, dtype=dtype, device=device)
-        mask.masked_fill_(~allowed, float("-inf"))
-        return mask
-
     def _write_decode(self, pool: BlockPool, tables: list[BlockTable], k: torch.Tensor, v: torch.Tensor) -> None:
         # k, v: (batch, n_kv_heads, 1, head_dim), one new token per sequence.
         for i, table in enumerate(tables):
@@ -153,18 +138,14 @@ class Attention(nn.Module):
                 start_block = prefix_len // pool.block_size
                 self._write_prefill(pool, table, k_suffix, v_suffix, start_block=start_block)
                 k_prefix, v_prefix = self._gather_prefix_kv(pool, table, prefix_len)
-                k_total = torch.cat([k_prefix, k_suffix], dim=0).transpose(0, 1).unsqueeze(0)
-                v_total = torch.cat([v_prefix, v_suffix], dim=0).transpose(0, 1).unsqueeze(0)
-                k_attn = k_total.repeat_interleave(self.n_rep, dim=1)
-                v_attn = v_total.repeat_interleave(self.n_rep, dim=1)
-                mask = self._staircase_mask(prefix_len, seq_len, q.dtype, q.device)
-                out = F.scaled_dot_product_attention(q, k_attn, v_attn, attn_mask=mask)
+                k_total = torch.cat([k_prefix, k_suffix], dim=0).transpose(0, 1)  # (n_kv_heads, prefix+seq, head_dim)
+                v_total = torch.cat([v_prefix, v_suffix], dim=0).transpose(0, 1)
             else:
                 self._write_prefill(pool, table, k_suffix, v_suffix)
-                k_attn = k.repeat_interleave(self.n_rep, dim=1)
-                v_attn = v.repeat_interleave(self.n_rep, dim=1)
-                out = F.scaled_dot_product_attention(q, k_attn, v_attn, is_causal=True)
-            out = out.transpose(1, 2).contiguous().view(bsz, seq_len, -1)
+                k_total = k[0]  # (n_kv_heads, seq_len, head_dim)
+                v_total = v[0]
+            out = flash_attention_prefill(q[0], k_total, v_total, prefix_len, self.sm_scale, self.n_rep)
+            out = out.unsqueeze(0).transpose(1, 2).contiguous().view(bsz, seq_len, -1)
         else:
             self._write_decode(pool, block_tables, k, v)
             block_tables_tensor, lengths_tensor = decode_ctx
