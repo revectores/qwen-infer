@@ -1,0 +1,25 @@
+
+========================================================================
+INFERENCE OPTIMIZATION BENCHMARK RESULT
+========================================================================
+Score profile: vllm_reference_teacher_v7_component_tiered (full score speedup bar=1.60x)
+Model: ../models/Qwen2.5-0.5B-Instruct
+Runtime: host=rex  gpu=N/A  CUDA_VISIBLE_DEVICES=unset
+Config: device=mps  dtype=float32  attn=sdpa  seed=0  local_files_only=True
+Workload: suites=long_context,decode_throughput,ttft_prefill,serving_schedule,mixed_serving,decode_cache_stress  limit=1  baseline=/Users/rex/codebase/qwen-infer/student_release/data/public_baseline_summary.json
+------------------------------------------------------------------------
+Long Context Correctness   30.00 / 30   partial=1.000  exact=1.000
+Decode TPS                 17.00 / 25   tps=41.9  speedup=0.19x  valid=1.000
+TTFT / Prefill Latency     10.72 / 20   avg=0.321s(0.11x)  p95=0.321s(0.20x)  buckets=1
+TTFT Breakdown             bucket_avg= 5.79/12  bucket_p95= 2.93/6  quality=2.00/2  valid=1.000
+Serving / Scheduling        7.70 / 15   tps=40.8  speedup=0.10x  p95=2.277s  iface=generate
+Runtime Robustness         10.00 / 10   runtime=1.000  valid=1.000
+Diagnostics                not scored   batch_scale=1.00x  mixed_tps=26.3(0.26x)  prefix_shared=0.00x  copy_prefix=0.048
+Cache/Memory Diagnostic    not scored   cache_tps=22.1(0.19x)  growth=0.00 MB/100tok  extra=0 MB  cache_metric=peak_extra_fallback  cache_peak_saving=100.0%
+Realism Guard: OK
+Component Tiering         raw=75.42  before_cap=75.42  full_bar=1.60x
+------------------------------------------------------------------------
+FINAL SCORE: 75.42 / 100   CAP: 100
+SERVER/GPU: host=rex | gpu=N/A | CUDA_VISIBLE_DEVICES=unset
+RUN CONFIG: model=../models/Qwen2.5-0.5B-Instruct | dtype=float32 | attn=sdpa | seed=0 | suites=long_context,decode_throughput,ttft_prefill,serving_schedule,mixed_serving,decode_cache_stress | limit=1
+========================================================================

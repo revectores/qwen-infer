@@ -1,0 +1,6 @@
+torch
+huggingface_hub
+tokenizers
+safetensors
+jinja2
+numpy
