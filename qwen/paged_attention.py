@@ -18,6 +18,8 @@ Two implementations are provided:
   reading each block straight out of the pool by block id.
 """
 
+import os
+
 import torch
 
 try:
@@ -27,6 +29,12 @@ try:
     _TRITON_AVAILABLE = True
 except ImportError:  # pragma: no cover - triton not installed
     _TRITON_AVAILABLE = False
+
+# Escape hatch to force the plain-PyTorch reference path even on CUDA,
+# without touching call sites -- set once, e.g. to compare against Triton
+# on hardware (pre-Ampere/no cp.async) where Triton's codegen is known to
+# perform far below cuBLAS/vendor-library efficiency.
+_DISABLE_TRITON = os.environ.get("QWEN_DISABLE_TRITON", "") == "1"
 
 
 def _decode_reference(
@@ -197,6 +205,6 @@ def paged_attention_decode(
     sm_scale: float,
     force_reference: bool = False,
 ) -> torch.Tensor:
-    if q.is_cuda and _TRITON_AVAILABLE and not force_reference:
+    if q.is_cuda and _TRITON_AVAILABLE and not force_reference and not _DISABLE_TRITON:
         return _decode_triton(q, k_pool, v_pool, block_tables, seq_lens, block_size, n_rep, sm_scale)
     return _decode_reference(q, k_pool, v_pool, block_tables, seq_lens, block_size, n_rep, sm_scale)
