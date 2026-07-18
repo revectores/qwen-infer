@@ -23,6 +23,7 @@ if str(_REPO_ROOT) not in sys.path:
 from qwen.generate import SamplingParams
 from qwen.generate import generate as run_qwen_generate
 from qwen.loader import load_model as load_qwen_model
+from qwen.radix_cache import RadixCache
 from qwen.tokenizer import QwenTokenizer
 
 _DTYPE_MAP = {
@@ -58,6 +59,14 @@ class StudentEngine:
         self.tokenizer = QwenTokenizer(model_path)
         self.model = load_qwen_model(model_path, device=self.device, dtype=self.torch_dtype)
 
+        # Persistent across every generate() call in this engine's lifetime
+        # (not recreated per call) -- RadixAttention-style automatic prefix
+        # reuse only pays off if the cache actually survives between calls,
+        # so different requests sharing a system prompt / template can hit
+        # blocks a previous request already computed.
+        pool = self.model.new_block_pool(num_blocks=8192, block_size=16, device=self.device)
+        self.radix_cache = RadixCache(pool)
+
     def generate(
         self,
         prompts: list[str],
@@ -84,6 +93,7 @@ class StudentEngine:
                     chat_prompts,
                     params,
                     device=self.device,
+                    radix_cache=self.radix_cache,
                 )
             )
         return outputs

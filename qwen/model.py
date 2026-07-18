@@ -83,19 +83,52 @@ class Attention(nn.Module):
         self.v_proj = nn.Linear(config.hidden_size, self.n_kv_heads * self.head_dim, bias=True)
         self.o_proj = nn.Linear(self.n_heads * self.head_dim, config.hidden_size, bias=False)
 
-    def _write_prefill(self, pool: BlockPool, table: BlockTable, k: torch.Tensor, v: torch.Tensor) -> None:
-        # k, v: (seq_len, n_kv_heads, head_dim); table.length == 0, table.block_ids all freshly allocated.
+    def _write_prefill(
+        self, pool: BlockPool, table: BlockTable, k: torch.Tensor, v: torch.Tensor, start_block: int = 0
+    ) -> None:
+        # k, v: (seq_len, n_kv_heads, head_dim) for the NEW (uncached) suffix
+        # only. start_block is how many of table.block_ids are already
+        # occupied by a reused cached prefix (skip writing those).
         seq_len = k.shape[0]
         block_size = pool.block_size
         n_full = seq_len // block_size
         rem = seq_len % block_size
         if n_full > 0:
-            ids = torch.tensor(table.block_ids[:n_full], dtype=torch.long, device=k.device)
+            ids = torch.tensor(table.block_ids[start_block : start_block + n_full], dtype=torch.long, device=k.device)
             k_blocks = k[: n_full * block_size].reshape(n_full, block_size, -1, self.head_dim)
             v_blocks = v[: n_full * block_size].reshape(n_full, block_size, -1, self.head_dim)
             pool.write_blocks(self.layer_idx, ids, k_blocks, v_blocks)
         if rem > 0:
-            pool.write(self.layer_idx, table.block_ids[n_full], 0, k[n_full * block_size :], v[n_full * block_size :])
+            pool.write(
+                self.layer_idx,
+                table.block_ids[start_block + n_full],
+                0,
+                k[n_full * block_size :],
+                v[n_full * block_size :],
+            )
+
+    def _gather_prefix_kv(self, pool: BlockPool, table: BlockTable, prefix_len: int) -> tuple[torch.Tensor, torch.Tensor]:
+        num_blocks = prefix_len // pool.block_size
+        ids = torch.tensor(table.block_ids[:num_blocks], dtype=torch.long, device=pool.k_pool[self.layer_idx].device)
+        k = pool.k_pool[self.layer_idx][ids].reshape(prefix_len, -1, self.head_dim)  # (prefix_len, n_kv_heads, head_dim)
+        v = pool.v_pool[self.layer_idx][ids].reshape(prefix_len, -1, self.head_dim)
+        return k, v
+
+    @staticmethod
+    def _staircase_mask(prefix_len: int, suffix_len: int, dtype, device) -> torch.Tensor:
+        """Additive bias so suffix query i (the (prefix_len+i)-th token
+        overall) attends to keys [0, prefix_len+i] inclusive -- ordinary
+        causal masking, just offset by an already-cached prefix. PyTorch's
+        is_causal=True does NOT do this for rectangular (L != S) inputs (it
+        top-left-aligns instead, verified empirically), so it's built
+        explicitly here rather than relying on that flag."""
+        total = prefix_len + suffix_len
+        row = torch.arange(suffix_len, device=device).unsqueeze(1)
+        col = torch.arange(total, device=device).unsqueeze(0)
+        allowed = col <= (prefix_len + row)
+        mask = torch.zeros(suffix_len, total, dtype=dtype, device=device)
+        mask.masked_fill_(~allowed, float("-inf"))
+        return mask
 
     def _write_decode(self, pool: BlockPool, tables: list[BlockTable], k: torch.Tensor, v: torch.Tensor) -> None:
         # k, v: (batch, n_kv_heads, 1, head_dim), one new token per sequence.
@@ -103,7 +136,7 @@ class Attention(nn.Module):
             block_id, offset, _ = table.write_slices(1)[0]
             pool.write(self.layer_idx, block_id, offset, k[i].transpose(0, 1), v[i].transpose(0, 1))
 
-    def forward(self, x, cos, sin, mode, pool: BlockPool, block_tables: list[BlockTable], decode_ctx=None):
+    def forward(self, x, cos, sin, mode, pool: BlockPool, block_tables: list[BlockTable], decode_ctx=None, prefix_len: int = 0):
         bsz, seq_len, _ = x.shape
 
         q = self.q_proj(x).view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
@@ -113,10 +146,24 @@ class Attention(nn.Module):
         q, k = apply_rotary_pos_emb(q, k, cos, sin)
 
         if mode == "prefill":
-            self._write_prefill(pool, block_tables[0], k[0].transpose(0, 1), v[0].transpose(0, 1))
-            k_attn = k.repeat_interleave(self.n_rep, dim=1)
-            v_attn = v.repeat_interleave(self.n_rep, dim=1)
-            out = F.scaled_dot_product_attention(q, k_attn, v_attn, is_causal=True)
+            table = block_tables[0]
+            k_suffix = k[0].transpose(0, 1)  # (seq_len, n_kv_heads, head_dim)
+            v_suffix = v[0].transpose(0, 1)
+            if prefix_len > 0:
+                start_block = prefix_len // pool.block_size
+                self._write_prefill(pool, table, k_suffix, v_suffix, start_block=start_block)
+                k_prefix, v_prefix = self._gather_prefix_kv(pool, table, prefix_len)
+                k_total = torch.cat([k_prefix, k_suffix], dim=0).transpose(0, 1).unsqueeze(0)
+                v_total = torch.cat([v_prefix, v_suffix], dim=0).transpose(0, 1).unsqueeze(0)
+                k_attn = k_total.repeat_interleave(self.n_rep, dim=1)
+                v_attn = v_total.repeat_interleave(self.n_rep, dim=1)
+                mask = self._staircase_mask(prefix_len, seq_len, q.dtype, q.device)
+                out = F.scaled_dot_product_attention(q, k_attn, v_attn, attn_mask=mask)
+            else:
+                self._write_prefill(pool, table, k_suffix, v_suffix)
+                k_attn = k.repeat_interleave(self.n_rep, dim=1)
+                v_attn = v.repeat_interleave(self.n_rep, dim=1)
+                out = F.scaled_dot_product_attention(q, k_attn, v_attn, is_causal=True)
             out = out.transpose(1, 2).contiguous().view(bsz, seq_len, -1)
         else:
             self._write_decode(pool, block_tables, k, v)
@@ -154,8 +201,8 @@ class DecoderLayer(nn.Module):
         self.input_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps)
 
-    def forward(self, x, cos, sin, mode, pool: BlockPool, block_tables: list[BlockTable], decode_ctx=None):
-        x = x + self.self_attn(self.input_layernorm(x), cos, sin, mode, pool, block_tables, decode_ctx)
+    def forward(self, x, cos, sin, mode, pool: BlockPool, block_tables: list[BlockTable], decode_ctx=None, prefix_len: int = 0):
+        x = x + self.self_attn(self.input_layernorm(x), cos, sin, mode, pool, block_tables, decode_ctx, prefix_len)
         x = x + self.mlp(self.post_attention_layernorm(x))
         return x
 
@@ -169,7 +216,7 @@ class QwenModel(nn.Module):
         self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.rotary_emb = RotaryEmbedding(config.head_dim, config.rope_theta, config.max_position_embeddings)
 
-    def forward(self, input_ids, positions, mode: str, pool: BlockPool, block_tables: list[BlockTable]):
+    def forward(self, input_ids, positions, mode: str, pool: BlockPool, block_tables: list[BlockTable], prefix_len: int = 0):
         x = self.embed_tokens(input_ids)
         cos, sin = self.rotary_emb(positions, x.device, x.dtype)
 
@@ -185,7 +232,7 @@ class QwenModel(nn.Module):
             decode_ctx = (block_tables_tensor, lengths_tensor)
 
         for layer in self.layers:
-            x = layer(x, cos, sin, mode, pool, block_tables, decode_ctx)
+            x = layer(x, cos, sin, mode, pool, block_tables, decode_ctx, prefix_len)
         return self.norm(x)
 
 
@@ -207,8 +254,9 @@ class QwenForCausalLM(nn.Module):
         pool: BlockPool,
         block_tables: list[BlockTable],
         last_only: bool = False,
+        prefix_len: int = 0,
     ):
-        hidden = self.model(input_ids, positions, mode, pool, block_tables)
+        hidden = self.model(input_ids, positions, mode, pool, block_tables, prefix_len)
         if last_only:
             hidden = hidden[:, -1:, :]
         if self.lm_head is None:

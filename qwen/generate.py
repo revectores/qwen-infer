@@ -4,6 +4,7 @@ import torch
 
 from .block_manager import BlockTable
 from .model import QwenForCausalLM
+from .radix_cache import RadixCache
 
 
 @dataclass
@@ -56,34 +57,80 @@ def generate(
     params: SamplingParams | None = None,
     device: str = "cpu",
     block_size: int = 16,
+    radix_cache: RadixCache | None = None,
 ) -> list[str]:
     """Per-sequence paged-KV-cache generation: prefill runs one sequence at a
     time (no padding needed -- each sequence keeps its own true length), then
     all still-active sequences step together in a batched paged decode loop.
+
+    If `radix_cache` is given (a persistent cache the caller keeps across
+    generate() calls), each prompt's longest already-cached prefix -- against
+    any previously seen sequence, not just an identical one -- is reused, and
+    only the new suffix is actually run through the model. Without it, a
+    fresh ephemeral pool is created and freed within this single call, same
+    as before RadixAttention support existed.
     """
     params = params or SamplingParams()
     dtype = next(model.parameters()).dtype
 
     prompt_ids = [tokenizer.encode(p) for p in prompts]
-    pool = model.new_block_pool(
-        num_blocks=_estimate_num_blocks([len(ids) for ids in prompt_ids], params.max_new_tokens, block_size),
-        block_size=block_size,
-        dtype=dtype,
-        device=device,
-    )
 
-    tables: list[BlockTable] = [BlockTable(block_size) for _ in prompt_ids]
+    if radix_cache is None:
+        pool = model.new_block_pool(
+            num_blocks=_estimate_num_blocks([len(ids) for ids in prompt_ids], params.max_new_tokens, block_size),
+            block_size=block_size,
+            dtype=dtype,
+            device=device,
+        )
+    else:
+        pool = radix_cache.pool
+
+    tables: list[BlockTable] = [BlockTable(pool.block_size) for _ in prompt_ids]
+    matched_nodes_per_seq: list[list] = [[] for _ in prompt_ids]
+    tree_owned_blocks_per_seq: list[int] = [0] * len(prompt_ids)
     generated_tokens: list[list[int]] = [[] for _ in prompt_ids]
     next_tokens: list[torch.Tensor] = [None] * len(prompt_ids)  # type: ignore[list-item]
 
     # Prefill: one sequence at a time, no padding, true length RoPE positions.
     for i, ids in enumerate(prompt_ids):
         table = tables[i]
-        table.reserve(pool, len(ids))
-        input_ids = torch.tensor([ids], dtype=torch.long, device=device)
-        positions = torch.arange(len(ids), device=device).unsqueeze(0)
-        logits = model(input_ids, positions, "prefill", pool, [table], last_only=True)
+        prefix_len = 0
+        attach_node = None
+
+        if radix_cache is not None:
+            matched_block_ids, matched_nodes = radix_cache.match_prefix(ids)
+            # Always leave at least the prompt's last token to compute fresh,
+            # so there's always a real forward pass producing next-token logits.
+            usable_blocks = min(len(matched_block_ids), (len(ids) - 1) // pool.block_size)
+            if usable_blocks < len(matched_nodes):
+                radix_cache.release(matched_nodes[usable_blocks:])
+            matched_nodes_per_seq[i] = matched_nodes[:usable_blocks]
+            table.append_block_ids(matched_block_ids[:usable_blocks])
+            prefix_len = usable_blocks * pool.block_size
+            table.length = prefix_len
+            attach_node = matched_nodes[usable_blocks - 1] if usable_blocks > 0 else radix_cache.root
+
+        suffix_len = len(ids) - prefix_len
+        if radix_cache is not None:
+            radix_cache.reserve_with_eviction(table.blocks_needed(suffix_len))
+        table.reserve(pool, suffix_len)
+
+        input_ids = torch.tensor([ids[prefix_len:]], dtype=torch.long, device=device)
+        positions = torch.arange(prefix_len, len(ids), device=device).unsqueeze(0)
+        logits = model(input_ids, positions, "prefill", pool, [table], last_only=True, prefix_len=prefix_len)
         table.length = len(ids)
+
+        if radix_cache is not None:
+            total_full_blocks = len(ids) // pool.block_size
+            if total_full_blocks > (prefix_len // pool.block_size):
+                start = prefix_len // pool.block_size
+                new_tokens = ids[start * pool.block_size : total_full_blocks * pool.block_size]
+                new_block_ids = table.block_ids[start:total_full_blocks]
+                inserted_nodes, actual_block_ids = radix_cache.insert(new_tokens, new_block_ids, attach_node=attach_node)
+                table.block_ids[start:total_full_blocks] = actual_block_ids
+                matched_nodes_per_seq[i].extend(inserted_nodes)
+            tree_owned_blocks_per_seq[i] = total_full_blocks
+
         next_token = _sample_next_token(logits[:, -1, :], params)
         next_tokens[i] = next_token
         generated_tokens[i].append(int(next_token.item()))
@@ -99,6 +146,8 @@ def generate(
             break
 
         step_tables = [tables[i] for i in active]
+        if radix_cache is not None:
+            radix_cache.reserve_with_eviction(sum(t.blocks_needed(1) for t in step_tables))
         for table in step_tables:
             table.reserve(pool, 1)
 
@@ -125,6 +174,10 @@ def generate(
             trimmed.append(t)
         outputs.append(tokenizer.decode(trimmed))
 
-    for table in tables:
-        pool.free(table.block_ids)
+    for i, table in enumerate(tables):
+        if radix_cache is not None:
+            radix_cache.release(matched_nodes_per_seq[i])
+            pool.free(table.block_ids[tree_owned_blocks_per_seq[i] :])
+        else:
+            pool.free(table.block_ids)
     return outputs
