@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 import torch
@@ -39,5 +40,6 @@ def load_model(model_dir: str | Path, device: str = "cpu", dtype: torch.dtype = 
 
     model = model.to(device=device, dtype=dtype)
     model.eval()
-    model.fuse_inference()
+    if os.environ.get("QWEN_DISABLE_FUSION", "0") != "1":
+        model.fuse_inference()
     return model
