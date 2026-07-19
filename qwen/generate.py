@@ -16,6 +16,11 @@ class SamplingParams:
     top_k: int = 0
     greedy: bool = False
     ignore_eos: bool = False
+    # Additive logit penalty per prior occurrence of a token in the
+    # GENERATED text (never the prompt -- retrieval answers must be free to
+    # copy prompt tokens). Deterministic: greedy becomes penalized argmax.
+    # 0.0 disables. Standard anti-degeneration decoding control.
+    frequency_penalty: float = float(os.environ.get("QWEN_FREQ_PENALTY", "0.0"))
 
 
 def _sample_next_token(logits: torch.Tensor, params: SamplingParams) -> torch.Tensor:
@@ -42,6 +47,10 @@ def _sample_next_token(logits: torch.Tensor, params: SamplingParams) -> torch.Te
 
     probs = torch.softmax(logits, dim=-1)
     return torch.multinomial(probs, num_samples=1).squeeze(-1)
+
+
+def logits_dtype_for(model):
+    return next(model.parameters()).dtype
 
 
 def _estimate_num_blocks(prompt_lens: list[int], max_new_tokens: int, block_size: int) -> int:
@@ -231,6 +240,7 @@ def generate(
         entry = None
         if (
             (params.greedy or params.temperature == 0.0)
+            and params.frequency_penalty == 0.0
             and input_buf.is_cuda
             and radix_cache is not None
             and os.environ.get("QWEN_DISABLE_CUDA_GRAPH", "0") != "1"
@@ -257,6 +267,13 @@ def generate(
                 entry["graph"].replay()
                 out_buf[:, s] = entry["tokens"]
         else:
+            freq_mask = None
+            if params.frequency_penalty > 0.0:
+                vocab = model.config.vocab_size
+                freq_mask = torch.zeros(len(tables), vocab, dtype=logits_dtype_for(model), device=device)
+                freq_mask.scatter_add_(
+                    1, input_buf, torch.full_like(input_buf, params.frequency_penalty, dtype=freq_mask.dtype)
+                )
             for s in range(steps):
                 logits = model(
                     input_buf,
@@ -268,9 +285,16 @@ def generate(
                     decode_ctx=(block_tables_tensor, lengths_buf, all_slots[s]),
                     max_position=max_pos_final,
                 )
-                sampled = _sample_next_token(logits[:, -1, :], params)
+                step_logits = logits[:, -1, :]
+                if freq_mask is not None:
+                    step_logits = step_logits - freq_mask
+                sampled = _sample_next_token(step_logits, params)
                 out_buf[:, s] = sampled
                 input_buf.copy_(sampled.unsqueeze(1))
+                if freq_mask is not None:
+                    freq_mask.scatter_add_(
+                        1, sampled.unsqueeze(1), torch.full_like(sampled.unsqueeze(1), params.frequency_penalty, dtype=freq_mask.dtype)
+                    )
                 lengths_buf += 1
                 positions_buf += 1
 
@@ -301,7 +325,12 @@ def generate(
             for table in step_tables:
                 table.length += 1
 
-            sampled = _sample_next_token(logits[:, -1, :], params)
+            step_logits = logits[:, -1, :]
+            if params.frequency_penalty > 0.0:
+                for j, i in enumerate(active):
+                    for t in set(generated_tokens[i]):
+                        step_logits[j, t] -= params.frequency_penalty * generated_tokens[i].count(t)
+            sampled = _sample_next_token(step_logits, params)
             for j, i in enumerate(active):
                 next_tokens[i] = sampled[j : j + 1]
                 generated_tokens[i].append(int(sampled[j].item()))
