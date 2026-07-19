@@ -1,0 +1,155 @@
+Static strict-rule and signature checks passed.
+
+########################################################################
+Running student in an isolated process
+########################################################################
+========================================================================
+ENGINE: student
+Model:  ../models/Qwen2.5-0.5B-Instruct
+Device: cuda  dtype=float16  attn=sdpa  seed=0
+Suite isolation: process (6 fresh worker processes)
+========================================================================
+
+########################################################################
+Running isolated suite worker: long_context
+########################################################################
+========================================================================
+ENGINE: student
+Model:  ../models/Qwen2.5-0.5B-Instruct
+Device: cuda  dtype=float16  attn=sdpa  seed=0
+========================================================================
+Initialized in 6.80s, allocated=2486 MB, reserved=2528 MB
+Warmup: 1 global generate call(s)
+
+[long_context] data=/root/autodl-tmp/qwen-infer/student_release/data/public_long_context.jsonl cases=15 batch_sizes=[1] max_new_tokens=[96]
+
+WORKER SUMMARY
+------------------------------------------------------------------------
+engine=student  gpu=NVIDIA GeForce RTX 2080 Ti  runtime=1.000  valid=1.000  peak=2624 MB
+long_context          valid=0.000  tps=43.4
+
+########################################################################
+Running isolated suite worker: decode_throughput
+########################################################################
+========================================================================
+ENGINE: student
+Model:  ../models/Qwen2.5-0.5B-Instruct
+Device: cuda  dtype=float16  attn=sdpa  seed=0
+========================================================================
+Initialized in 6.76s, allocated=2486 MB, reserved=2528 MB
+Warmup: 1 global generate call(s)
+
+[decode_throughput] data=/root/autodl-tmp/qwen-infer/student_release/data/public_decode_throughput.jsonl cases=12 batch_sizes=[1, 2, 4] max_new_tokens=[128]
+
+WORKER SUMMARY
+------------------------------------------------------------------------
+engine=student  gpu=NVIDIA GeForce RTX 2080 Ti  runtime=1.000  valid=1.000  peak=2506 MB
+decode_throughput     valid=1.000  tps=77.0 best_bs=4 best_tps=156.2
+
+########################################################################
+Running isolated suite worker: ttft_prefill
+########################################################################
+========================================================================
+ENGINE: student
+Model:  ../models/Qwen2.5-0.5B-Instruct
+Device: cuda  dtype=float16  attn=sdpa  seed=0
+========================================================================
+Initialized in 8.86s, allocated=2486 MB, reserved=2528 MB
+Warmup: 1 global generate call(s)
+
+[ttft_prefill] data=/root/autodl-tmp/qwen-infer/student_release/data/public_ttft_prefill.jsonl cases=8 batch_sizes=[1] max_new_tokens=[1]
+
+WORKER SUMMARY
+------------------------------------------------------------------------
+engine=student  gpu=NVIDIA GeForce RTX 2080 Ti  runtime=1.000  valid=1.000  peak=2768 MB
+ttft_prefill          valid=1.000  lat=0.035s best_bs=1 best_tps=29.0
+
+########################################################################
+Running isolated suite worker: serving_schedule
+########################################################################
+========================================================================
+ENGINE: student
+Model:  ../models/Qwen2.5-0.5B-Instruct
+Device: cuda  dtype=float16  attn=sdpa  seed=0
+========================================================================
+Initialized in 9.26s, allocated=2486 MB, reserved=2528 MB
+Warmup: 1 global generate call(s)
+
+[serving_schedule] data=/root/autodl-tmp/qwen-infer/student_release/data/public_serving_schedule.jsonl requests=12 mode=request_stream fallback_generate_batch_size=4 max_new_tokens=[96]
+
+WORKER SUMMARY
+------------------------------------------------------------------------
+engine=student  gpu=NVIDIA GeForce RTX 2080 Ti  runtime=1.000  valid=0.333  peak=2773 MB
+serving_schedule      valid=0.333  tps=138.7 best_bs=12 best_tps=138.7
+
+########################################################################
+Running isolated suite worker: mixed_serving
+########################################################################
+========================================================================
+ENGINE: student
+Model:  ../models/Qwen2.5-0.5B-Instruct
+Device: cuda  dtype=float16  attn=sdpa  seed=0
+========================================================================
+Initialized in 8.04s, allocated=2486 MB, reserved=2528 MB
+Warmup: 1 global generate call(s)
+
+[mixed_serving] data=/root/autodl-tmp/qwen-infer/student_release/data/public_mixed_serving.jsonl cases=12 batch_sizes=[1, 2] max_new_tokens=[64]
+
+WORKER SUMMARY
+------------------------------------------------------------------------
+engine=student  gpu=NVIDIA GeForce RTX 2080 Ti  runtime=1.000  valid=0.250  peak=2687 MB
+mixed_serving         valid=0.250  tps=39.3 best_bs=2 best_tps=54.4
+
+########################################################################
+Running isolated suite worker: decode_cache_stress
+########################################################################
+========================================================================
+ENGINE: student
+Model:  ../models/Qwen2.5-0.5B-Instruct
+Device: cuda  dtype=float16  attn=sdpa  seed=0
+========================================================================
+Initialized in 7.58s, allocated=2486 MB, reserved=2528 MB
+Warmup: 1 global generate call(s)
+
+[decode_cache_stress] data=/root/autodl-tmp/qwen-infer/student_release/data/public_decode_cache_stress.jsonl cases=4 batch_sizes=[2, 4] max_new_tokens=[128, 256, 512]
+
+WORKER SUMMARY
+------------------------------------------------------------------------
+engine=student  gpu=NVIDIA GeForce RTX 2080 Ti  runtime=1.000  valid=0.000  peak=2552 MB
+decode_cache_stress   valid=0.000  tps=58.5 primary_bs=4
+
+WORKER SUMMARY
+------------------------------------------------------------------------
+engine=student  gpu=NVIDIA GeForce RTX 2080 Ti  runtime=1.000  valid=0.580  peak=2773 MB
+long_context          valid=0.000  tps=43.4
+decode_throughput     valid=1.000  tps=77.0 best_bs=4 best_tps=156.2
+ttft_prefill          valid=1.000  lat=0.035s best_bs=1 best_tps=29.0
+serving_schedule      valid=0.333  tps=138.7 best_bs=12 best_tps=138.7
+mixed_serving         valid=0.250  tps=39.3 best_bs=2 best_tps=54.4
+decode_cache_stress   valid=0.000  tps=58.5 primary_bs=4
+
+========================================================================
+INFERENCE OPTIMIZATION BENCHMARK RESULT
+========================================================================
+Score profile: vllm_reference_teacher_v7_component_tiered (full score speedup bar=1.60x)
+Model: ../models/Qwen2.5-0.5B-Instruct
+Runtime: host=autodl-container-22da11ad52-088ab4ae  gpu=NVIDIA GeForce RTX 2080 Ti  CUDA_VISIBLE_DEVICES=unset
+Config: device=cuda  dtype=float16  attn=sdpa  seed=0  local_files_only=True
+Workload: suites=long_context,decode_throughput,ttft_prefill,serving_schedule,mixed_serving,decode_cache_stress  limit=None  baseline=/root/autodl-tmp/qwen-infer/student_release/data/public_baseline_summary.json
+------------------------------------------------------------------------
+Long Context Correctness    0.00 / 30   partial=0.000  exact=0.000
+Decode TPS                 22.88 / 25   tps=156.2  speedup=0.70x  valid=1.000
+TTFT / Prefill Latency     19.06 / 20   avg=0.035s(1.03x)  p95=0.044s(1.44x)  buckets=4
+TTFT Breakdown             bucket_avg=11.35/12  bucket_p95= 5.71/6  quality=2.00/2  valid=1.000
+Serving / Scheduling        3.55 / 15   tps=138.7  speedup=0.33x  p95=7.369s  iface=generate
+Runtime Robustness         10.00 / 10   runtime=1.000  valid=0.580
+Diagnostics                not scored   batch_scale=3.25x  mixed_tps=54.4(0.54x)  prefix_shared=1.29x  copy_prefix=0.038
+Cache/Memory Diagnostic    not scored   cache_tps=83.2(0.73x)  growth=0.00 MB/100tok  extra=286 MB  cache_metric=peak_extra_fallback  cache_peak_saving=87.9%
+Realism Guard: OK
+Component Tiering         raw=55.49  before_cap=55.49  full_bar=1.60x
+------------------------------------------------------------------------
+FINAL SCORE: 50.00 / 100   CAP: 50
+SERVER/GPU: host=autodl-container-22da11ad52-088ab4ae | gpu=NVIDIA GeForce RTX 2080 Ti | CUDA_VISIBLE_DEVICES=unset
+RUN CONFIG: model=../models/Qwen2.5-0.5B-Instruct | dtype=float16 | attn=sdpa | seed=0 | suites=long_context,decode_throughput,ttft_prefill,serving_schedule,mixed_serving,decode_cache_stress | limit=None
+========================================================================
+
