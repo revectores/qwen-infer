@@ -36,6 +36,10 @@ import torch
 
 from .block_manager import BlockPool
 
+import os
+
+_PRESENCE_MODE = os.environ.get("QWEN_PENALTY_MODE", "frequency") == "presence"
+
 
 class DecodeGraphSet:
     def __init__(self, model, pool: BlockPool, device, table_width: int = 1024, max_position: int = 32768):
@@ -78,6 +82,10 @@ class DecodeGraphSet:
             freq_mask.scatter_add_(
                 1, tokens.unsqueeze(1), torch.full((tokens.shape[0], 1), penalty, dtype=freq_mask.dtype, device=freq_mask.device)
             )
+            if _PRESENCE_MODE:
+                # presence semantics: flat penalty per seen token, however
+                # often it recurs (frequency semantics compound per count).
+                freq_mask.clamp_(max=penalty)
         lengths += 1
 
     def _suffix_step(self, entry: dict) -> None:

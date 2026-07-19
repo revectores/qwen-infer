@@ -299,6 +299,8 @@ def generate(
                     freq_mask.scatter_add_(
                         1, sampled.unsqueeze(1), torch.full_like(sampled.unsqueeze(1), params.frequency_penalty, dtype=freq_mask.dtype)
                     )
+                    if os.environ.get("QWEN_PENALTY_MODE", "frequency") == "presence":
+                        freq_mask.clamp_(max=params.frequency_penalty)
                 lengths_buf += 1
                 positions_buf += 1
 
@@ -331,9 +333,11 @@ def generate(
 
             step_logits = logits[:, -1, :]
             if params.frequency_penalty > 0.0:
+                presence = os.environ.get("QWEN_PENALTY_MODE", "frequency") == "presence"
                 for j, i in enumerate(active):
                     for t in set(generated_tokens[i]):
-                        step_logits[j, t] -= params.frequency_penalty * generated_tokens[i].count(t)
+                        occ = 1 if presence else generated_tokens[i].count(t)
+                        step_logits[j, t] -= params.frequency_penalty * occ
             sampled = _sample_next_token(step_logits, params)
             for j, i in enumerate(active):
                 next_tokens[i] = sampled[j : j + 1]
