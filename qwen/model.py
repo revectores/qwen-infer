@@ -53,13 +53,22 @@ def apply_rotary_pos_emb(q, k, cos, sin):
 
 
 class Attention(nn.Module):
-    """Attention with a real paged KV cache.
+    """Attention with a real paged KV cache, plus StreamingLLM-style sparsity:
+    every query attends to (a) a fixed handful of "sink" tokens at the very
+    start of the sequence (always kept, regardless of recency -- these carry
+    a disproportionate share of attention mass in practice and dropping them
+    causes the quality collapse plain sliding-window attention suffers from)
+    plus (b) a recency window of the last `window_tokens` tokens. Both are
+    rounded to whole blocks since our KV storage is already block-based.
 
     Prefill (mode="prefill"): a single fresh sequence (batch=1) is processed
-    with ordinary causal SDPA over its own just-computed K/V, which are then
-    written into the sequence's newly-allocated blocks in one vectorized
-    scatter (plus one small write for a partial trailing block) -- not a
-    Python loop per block.
+    with causal SDPA over its own just-computed K/V, using an explicit
+    sink+window mask so cached-prefix reuse (RadixAttention) composes
+    correctly. Only the sink blocks and the windowed tail of any cached
+    prefix are actually gathered (real memory/compute reduction on long
+    cached prefixes); a fresh, uncached long prompt's own suffix is still
+    one dense masked SDPA call (see commit message for why -- same
+    reasoning as the sliding-window-attention branch).
 
     Decode (mode="decode"): one new token per active sequence in the batch.
     The new K/V are written into each sequence's current block, then
@@ -67,6 +76,11 @@ class Attention(nn.Module):
     sequence's blocks directly from the shared pool via its block table --
     blocks are not gathered into one contiguous per-sequence tensor first
     (on CUDA; the non-CUDA fallback does gather, since SDPA requires it).
+    The block table handed to the kernel is pre-filtered to only the sink
+    blocks plus the last `window_blocks` blocks (see QwenModel.forward) --
+    a non-contiguous block list, which the existing kernel already
+    supports (that's the whole point of the paged design: a sequence's
+    blocks need not be contiguous or exhaustive). No kernel changes needed.
     """
 
     def __init__(self, config: QwenConfig, layer_idx: int):
@@ -77,6 +91,8 @@ class Attention(nn.Module):
         self.head_dim = config.head_dim
         self.n_rep = self.n_heads // self.n_kv_heads
         self.sm_scale = self.head_dim**-0.5
+        self.window_tokens = config.streaming_window_tokens
+        self.sink_blocks_cfg = config.streaming_sink_blocks
 
         self.q_proj = nn.Linear(config.hidden_size, self.n_heads * self.head_dim, bias=True)
         self.k_proj = nn.Linear(config.hidden_size, self.n_kv_heads * self.head_dim, bias=True)
@@ -107,26 +123,76 @@ class Attention(nn.Module):
                 v[n_full * block_size :],
             )
 
-    def _gather_prefix_kv(self, pool: BlockPool, table: BlockTable, prefix_len: int) -> tuple[torch.Tensor, torch.Tensor]:
-        num_blocks = prefix_len // pool.block_size
-        ids = torch.tensor(table.block_ids[:num_blocks], dtype=torch.long, device=pool.k_pool[self.layer_idx].device)
-        k = pool.k_pool[self.layer_idx][ids].reshape(prefix_len, -1, self.head_dim)  # (prefix_len, n_kv_heads, head_dim)
-        v = pool.v_pool[self.layer_idx][ids].reshape(prefix_len, -1, self.head_dim)
-        return k, v
+    def _window_blocks(self, pool: BlockPool) -> int:
+        return max(1, (self.window_tokens + pool.block_size - 1) // pool.block_size)
 
-    @staticmethod
-    def _staircase_mask(prefix_len: int, suffix_len: int, dtype, device) -> torch.Tensor:
-        """Additive bias so suffix query i (the (prefix_len+i)-th token
-        overall) attends to keys [0, prefix_len+i] inclusive -- ordinary
-        causal masking, just offset by an already-cached prefix. PyTorch's
-        is_causal=True does NOT do this for rectangular (L != S) inputs (it
-        top-left-aligns instead, verified empirically), so it's built
-        explicitly here rather than relying on that flag."""
-        total = prefix_len + suffix_len
+    def _gather_sink_window_prefix_kv(
+        self, pool: BlockPool, table: BlockTable, prefix_len: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Gathers only the sink blocks (first `sink_blocks_cfg` blocks of the
+        cached prefix) plus the windowed tail (last `window_blocks` blocks),
+        deduplicated for short prefixes. A cached prefix is always a whole
+        number of blocks (prefix_len is block-aligned, guaranteed by
+        generate.py), so every gathered block here is fully valid -- no
+        partial-block trimming is needed (unlike the decode side, where the
+        sequence's live tail block can be partial).
+
+        Returns (k, v, col_abs): col_abs is the absolute token position of
+        every gathered key, in the same order as k/v's token dimension --
+        needed by the caller to build a sink+window-aware mask, since the
+        gathered set is non-contiguous in general.
+        """
+        block_size = pool.block_size
+        total_blocks = prefix_len // block_size
+        sink_blocks = min(self.sink_blocks_cfg, total_blocks)
+        window_blocks = self._window_blocks(pool)
+        window_kept = min(total_blocks, window_blocks)
+        window_start = total_blocks - window_kept
+        overlap = max(0, sink_blocks - window_start)
+        window_start = window_start + overlap
+        window_kept = window_kept - overlap
+
+        sink_ids = table.block_ids[:sink_blocks]
+        window_ids = table.block_ids[window_start : window_start + window_kept] if window_kept > 0 else []
+        ids = sink_ids + window_ids
+        n = len(ids)
+        device = pool.k_pool[self.layer_idx].device
+        ids_t = torch.tensor(ids, dtype=torch.long, device=device)
+        k = pool.k_pool[self.layer_idx][ids_t].reshape(n * block_size, -1, self.head_dim)
+        v = pool.v_pool[self.layer_idx][ids_t].reshape(n * block_size, -1, self.head_dim)
+        col_abs = torch.cat(
+            [
+                torch.arange(sink_blocks * block_size, device=device),
+                torch.arange(window_start * block_size, (window_start + window_kept) * block_size, device=device),
+            ]
+        )
+        return k, v, col_abs
+
+    def _sink_window_mask(
+        self,
+        col_abs: torch.Tensor,
+        suffix_len: int,
+        prefix_len_abs: int,
+        sink_tokens: int,
+        dtype,
+        device,
+    ) -> torch.Tensor:
+        """Additive bias: suffix query i (absolute position prefix_len_abs+i)
+        may attend to key at absolute position col iff col <= prefix_len_abs+i
+        (ordinary causal -- PyTorch's is_causal=True does NOT do this for
+        rectangular (L != S) inputs, verified empirically) AND (col is one of
+        the fixed sink positions [0, sink_tokens) OR col is within
+        window_tokens of the query). col_abs gives the absolute position of
+        every key column, letting the caller pass a non-contiguous gathered
+        set (sink blocks ++ windowed prefix tail ++ suffix)."""
         row = torch.arange(suffix_len, device=device).unsqueeze(1)
-        col = torch.arange(total, device=device).unsqueeze(0)
-        allowed = col <= (prefix_len + row)
-        mask = torch.zeros(suffix_len, total, dtype=dtype, device=device)
+        row_abs = prefix_len_abs + row
+        col = col_abs.unsqueeze(0)
+        causal = col <= row_abs
+        in_window = col > (row_abs - self.window_tokens)
+        is_sink = col < sink_tokens
+        allowed = causal & (in_window | is_sink)
+        mask = torch.zeros(suffix_len, col_abs.shape[0], dtype=dtype, device=device)
         mask.masked_fill_(~allowed, float("-inf"))
         return mask
 
@@ -149,21 +215,27 @@ class Attention(nn.Module):
             table = block_tables[0]
             k_suffix = k[0].transpose(0, 1)  # (seq_len, n_kv_heads, head_dim)
             v_suffix = v[0].transpose(0, 1)
+            sink_tokens = self.sink_blocks_cfg * pool.block_size
             if prefix_len > 0:
                 start_block = prefix_len // pool.block_size
                 self._write_prefill(pool, table, k_suffix, v_suffix, start_block=start_block)
-                k_prefix, v_prefix = self._gather_prefix_kv(pool, table, prefix_len)
+                k_prefix, v_prefix, col_abs_prefix = self._gather_sink_window_prefix_kv(pool, table, prefix_len)
                 k_total = torch.cat([k_prefix, k_suffix], dim=0).transpose(0, 1).unsqueeze(0)
                 v_total = torch.cat([v_prefix, v_suffix], dim=0).transpose(0, 1).unsqueeze(0)
                 k_attn = k_total.repeat_interleave(self.n_rep, dim=1)
                 v_attn = v_total.repeat_interleave(self.n_rep, dim=1)
-                mask = self._staircase_mask(prefix_len, seq_len, q.dtype, q.device)
+                col_abs = torch.cat(
+                    [col_abs_prefix, torch.arange(prefix_len, prefix_len + seq_len, device=q.device)]
+                )
+                mask = self._sink_window_mask(col_abs, seq_len, prefix_len, sink_tokens, q.dtype, q.device)
                 out = F.scaled_dot_product_attention(q, k_attn, v_attn, attn_mask=mask)
             else:
                 self._write_prefill(pool, table, k_suffix, v_suffix)
                 k_attn = k.repeat_interleave(self.n_rep, dim=1)
                 v_attn = v.repeat_interleave(self.n_rep, dim=1)
-                out = F.scaled_dot_product_attention(q, k_attn, v_attn, is_causal=True)
+                col_abs = torch.arange(seq_len, device=q.device)
+                mask = self._sink_window_mask(col_abs, seq_len, 0, sink_tokens, q.dtype, q.device)
+                out = F.scaled_dot_product_attention(q, k_attn, v_attn, attn_mask=mask)
             out = out.transpose(1, 2).contiguous().view(bsz, seq_len, -1)
         else:
             self._write_decode(pool, block_tables, k, v)
@@ -222,13 +294,47 @@ class QwenModel(nn.Module):
 
         decode_ctx = None
         if mode == "decode":
-            max_blocks = max(len(t.block_ids) for t in block_tables)
+            # StreamingLLM sparsity: keep only the sink blocks (always) plus
+            # the last window_blocks blocks, and hand this non-contiguous
+            # block list to the (unmodified) paged decode kernel. The kernel
+            # only special-cases the LAST iterated block for partial-token
+            # masking, so as long as our synthesized `seq_len` makes it
+            # compute the right number of blocks (= len(kept_ids)) with the
+            # true partial-fill count landing on that last position, every
+            # other kept block (sink blocks, and all but the newest window
+            # block) is correctly treated as fully valid -- true for both,
+            # since sink blocks are never the sequence's live/current block
+            # and only the newest window block can ever be partial.
+            block_size = pool.block_size
+            window_blocks = max(1, (self.config.streaming_window_tokens + block_size - 1) // block_size)
+            sink_blocks_cfg = self.config.streaming_sink_blocks
+            kept_ids_per_seq: list[list[int]] = []
+            synth_lengths: list[int] = []
+            for t in block_tables:
+                total_blocks = len(t.block_ids)
+                true_length = t.length + 1
+                last_block_fill = true_length - (total_blocks - 1) * block_size
+
+                sink_blocks = min(sink_blocks_cfg, total_blocks)
+                window_kept = min(total_blocks, window_blocks)
+                window_start = total_blocks - window_kept
+                overlap = max(0, sink_blocks - window_start)
+                window_start += overlap
+                window_kept -= overlap
+
+                kept_ids = t.block_ids[:sink_blocks] + (
+                    t.block_ids[window_start : window_start + window_kept] if window_kept > 0 else []
+                )
+                kept_ids_per_seq.append(kept_ids)
+                n_kept = len(kept_ids)
+                synth_lengths.append((n_kept - 1) * block_size + last_block_fill)
+            max_blocks = max(len(ids) for ids in kept_ids_per_seq)
             block_tables_tensor = torch.tensor(
-                [t.block_ids + [0] * (max_blocks - len(t.block_ids)) for t in block_tables],
+                [ids + [0] * (max_blocks - len(ids)) for ids in kept_ids_per_seq],
                 dtype=torch.long,
                 device=x.device,
             )
-            lengths_tensor = torch.tensor([t.length + 1 for t in block_tables], dtype=torch.long, device=x.device)
+            lengths_tensor = torch.tensor(synth_lengths, dtype=torch.long, device=x.device)
             decode_ctx = (block_tables_tensor, lengths_tensor)
 
         for layer in self.layers:
