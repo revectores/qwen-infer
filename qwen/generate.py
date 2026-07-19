@@ -138,29 +138,87 @@ def generate(
     # Decode: batch every still-active sequence together each step.
     eos_ids = set(tokenizer.eos_token_ids)
     active = list(range(len(prompt_ids)))
+    steps = params.max_new_tokens - 1
 
-    for _ in range(params.max_new_tokens - 1):
-        if not params.ignore_eos:
-            active = [i for i in active if generated_tokens[i][-1] not in eos_ids]
-        if not active:
-            break
-
-        step_tables = [tables[i] for i in active]
+    if params.ignore_eos and steps > 0 and prompt_ids:
+        # Fast path (fixed-step decode): every sequence runs exactly `steps`
+        # more tokens, so the entire decode's block needs are known now.
+        # Pre-reserve them all, build the decode context (padded block-table
+        # tensor, lengths, and per-step flat KV write slots) once, and run a
+        # loop that never touches the host: no per-step Python list -> GPU
+        # copies, no per-sequence pool writes (one index_copy_ per layer
+        # instead), no .item()/.tolist() until after the last step.
         if radix_cache is not None:
-            radix_cache.reserve_with_eviction(sum(t.blocks_needed(1) for t in step_tables))
-        for table in step_tables:
-            table.reserve(pool, 1)
+            radix_cache.reserve_with_eviction(sum(t.blocks_needed(steps) for t in tables))
+        for table in tables:
+            table.reserve(pool, steps)
 
-        input_ids = torch.cat([next_tokens[i] for i in active]).unsqueeze(1)
-        positions = torch.tensor([tables[i].length for i in active], device=device).unsqueeze(1)
-        logits = model(input_ids, positions, "decode", pool, step_tables, last_only=True)
-        for table in step_tables:
-            table.length += 1
+        max_blocks = max(len(t.block_ids) for t in tables)
+        block_tables_tensor = torch.tensor(
+            [t.block_ids + [0] * (max_blocks - len(t.block_ids)) for t in tables],
+            dtype=torch.long,
+            device=device,
+        )
+        all_slots = torch.tensor(
+            [
+                [
+                    t.block_ids[(t.length + s) // pool.block_size] * pool.block_size
+                    + (t.length + s) % pool.block_size
+                    for t in tables
+                ]
+                for s in range(steps)
+            ],
+            dtype=torch.long,
+            device=device,
+        )  # (steps, batch)
+        lengths_buf = torch.tensor([t.length + 1 for t in tables], dtype=torch.long, device=device)
+        positions_buf = torch.tensor([[t.length] for t in tables], dtype=torch.long, device=device)
+        input_buf = torch.cat(next_tokens).unsqueeze(1)  # (batch, 1)
+        out_buf = torch.empty(len(tables), steps, dtype=torch.long, device=device)
 
-        sampled = _sample_next_token(logits[:, -1, :], params)
-        for j, i in enumerate(active):
-            next_tokens[i] = sampled[j : j + 1]
-            generated_tokens[i].append(int(sampled[j].item()))
+        for s in range(steps):
+            logits = model(
+                input_buf,
+                positions_buf,
+                "decode",
+                pool,
+                tables,
+                last_only=True,
+                decode_ctx=(block_tables_tensor, lengths_buf, all_slots[s]),
+            )
+            sampled = _sample_next_token(logits[:, -1, :], params)
+            out_buf[:, s] = sampled
+            input_buf.copy_(sampled.unsqueeze(1))
+            lengths_buf += 1
+            positions_buf += 1
+
+        for table in tables:
+            table.length += steps
+        for i, toks in enumerate(out_buf.tolist()):  # one host sync for the whole run
+            generated_tokens[i].extend(toks)
+    else:
+        for _ in range(steps):
+            if not params.ignore_eos:
+                active = [i for i in active if generated_tokens[i][-1] not in eos_ids]
+            if not active:
+                break
+
+            step_tables = [tables[i] for i in active]
+            if radix_cache is not None:
+                radix_cache.reserve_with_eviction(sum(t.blocks_needed(1) for t in step_tables))
+            for table in step_tables:
+                table.reserve(pool, 1)
+
+            input_ids = torch.cat([next_tokens[i] for i in active]).unsqueeze(1)
+            positions = torch.tensor([tables[i].length for i in active], device=device).unsqueeze(1)
+            logits = model(input_ids, positions, "decode", pool, step_tables, last_only=True)
+            for table in step_tables:
+                table.length += 1
+
+            sampled = _sample_next_token(logits[:, -1, :], params)
+            for j, i in enumerate(active):
+                next_tokens[i] = sampled[j : j + 1]
+                generated_tokens[i].append(int(sampled[j].item()))
 
     outputs = []
     for i, toks in enumerate(generated_tokens):

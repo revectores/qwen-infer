@@ -136,6 +136,17 @@ class Attention(nn.Module):
             block_id, offset, _ = table.write_slices(1)[0]
             pool.write(self.layer_idx, block_id, offset, k[i].transpose(0, 1), v[i].transpose(0, 1))
 
+    def _write_decode_slots(self, pool: BlockPool, slots: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> None:
+        """Vectorized decode-step KV write: one scatter per pool instead of one
+        Python-level write per sequence. `slots` is a (batch,) int64 tensor of
+        flat token slots (block_id * block_size + offset) precomputed by the
+        caller once for the whole decode run; k/v are (batch, n_kv_heads, 1,
+        head_dim)."""
+        flat_k = pool.k_pool[self.layer_idx].view(-1, pool.n_kv_heads, pool.head_dim)
+        flat_v = pool.v_pool[self.layer_idx].view(-1, pool.n_kv_heads, pool.head_dim)
+        flat_k.index_copy_(0, slots, k[:, :, 0, :])
+        flat_v.index_copy_(0, slots, v[:, :, 0, :])
+
     def forward(self, x, cos, sin, mode, pool: BlockPool, block_tables: list[BlockTable], decode_ctx=None, prefix_len: int = 0):
         bsz, seq_len, _ = x.shape
 
@@ -166,8 +177,11 @@ class Attention(nn.Module):
                 out = F.scaled_dot_product_attention(q, k_attn, v_attn, is_causal=True)
             out = out.transpose(1, 2).contiguous().view(bsz, seq_len, -1)
         else:
-            self._write_decode(pool, block_tables, k, v)
-            block_tables_tensor, lengths_tensor = decode_ctx
+            block_tables_tensor, lengths_tensor, write_slots = decode_ctx
+            if write_slots is not None:
+                self._write_decode_slots(pool, write_slots, k, v)
+            else:
+                self._write_decode(pool, block_tables, k, v)
             out = paged_attention_decode(
                 q[:, :, 0, :],
                 pool.k_pool[self.layer_idx],
@@ -216,12 +230,11 @@ class QwenModel(nn.Module):
         self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps)
         self.rotary_emb = RotaryEmbedding(config.head_dim, config.rope_theta, config.max_position_embeddings)
 
-    def forward(self, input_ids, positions, mode: str, pool: BlockPool, block_tables: list[BlockTable], prefix_len: int = 0):
+    def forward(self, input_ids, positions, mode: str, pool: BlockPool, block_tables: list[BlockTable], prefix_len: int = 0, decode_ctx=None):
         x = self.embed_tokens(input_ids)
         cos, sin = self.rotary_emb(positions, x.device, x.dtype)
 
-        decode_ctx = None
-        if mode == "decode":
+        if mode == "decode" and decode_ctx is None:
             max_blocks = max(len(t.block_ids) for t in block_tables)
             block_tables_tensor = torch.tensor(
                 [t.block_ids + [0] * (max_blocks - len(t.block_ids)) for t in block_tables],
@@ -229,7 +242,7 @@ class QwenModel(nn.Module):
                 device=x.device,
             )
             lengths_tensor = torch.tensor([t.length + 1 for t in block_tables], dtype=torch.long, device=x.device)
-            decode_ctx = (block_tables_tensor, lengths_tensor)
+            decode_ctx = (block_tables_tensor, lengths_tensor, None)
 
         for layer in self.layers:
             x = layer(x, cos, sin, mode, pool, block_tables, decode_ctx, prefix_len)
@@ -255,8 +268,9 @@ class QwenForCausalLM(nn.Module):
         block_tables: list[BlockTable],
         last_only: bool = False,
         prefix_len: int = 0,
+        decode_ctx=None,
     ):
-        hidden = self.model(input_ids, positions, mode, pool, block_tables, prefix_len)
+        hidden = self.model(input_ids, positions, mode, pool, block_tables, prefix_len, decode_ctx)
         if last_only:
             hidden = hidden[:, -1:, :]
         if self.lm_head is None:
