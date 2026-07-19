@@ -127,9 +127,37 @@ def generate(
             radix_cache.reserve_with_eviction(table.blocks_needed(suffix_len))
         table.reserve(pool, suffix_len)
 
-        input_ids = torch.tensor([ids[prefix_len:]], dtype=torch.long, device=device)
-        positions = torch.arange(prefix_len, len(ids), device=device).unsqueeze(0)
-        logits = model(input_ids, positions, "prefill", pool, [table], last_only=True, prefix_len=prefix_len, max_position=len(ids))
+        # Warm short-suffix fast path: when every full block of the prompt is
+        # already cached, the remaining 1..block_size suffix tokens run as a
+        # single persistent-CUDA-graph replay (a padded batch-16 decode step
+        # with per-row lengths -- see DecodeGraphSet.run_suffix_prefill)
+        # instead of an eager ~200-kernel prefill forward.
+        next_token = None
+        if (
+            radix_cache is not None
+            and prefix_len > 0
+            and len(ids) - prefix_len <= pool.block_size
+            and (params.greedy or params.temperature == 0.0)
+            and str(device).startswith("cuda")
+            and os.environ.get("QWEN_DISABLE_CUDA_GRAPH", "0") != "1"
+            and os.environ.get("QWEN_DISABLE_SUFFIX_GRAPH", "0") != "1"
+        ):
+            try:
+                graphs = get_decode_graphs(model, pool, device)
+                if (
+                    graphs is not None
+                    and len(table.block_ids) <= graphs.table_width
+                    and len(ids) + 1 <= graphs.max_position
+                ):
+                    next_token = graphs.run_suffix_prefill(ids[prefix_len:], prefix_len, table.block_ids).clone()
+            except Exception:
+                next_token = None  # fall through to the eager prefill
+
+        if next_token is None:
+            input_ids = torch.tensor([ids[prefix_len:]], dtype=torch.long, device=device)
+            positions = torch.arange(prefix_len, len(ids), device=device).unsqueeze(0)
+            logits = model(input_ids, positions, "prefill", pool, [table], last_only=True, prefix_len=prefix_len, max_position=len(ids))
+            next_token = _sample_next_token(logits[:, -1, :], params)
         table.length = len(ids)
 
         if radix_cache is not None:
@@ -143,7 +171,6 @@ def generate(
                 matched_nodes_per_seq[i].extend(inserted_nodes)
             tree_owned_blocks_per_seq[i] = total_full_blocks
 
-        next_token = _sample_next_token(logits[:, -1, :], params)
         next_tokens[i] = next_token
         generated_tokens[i].append(int(next_token.item()))
 

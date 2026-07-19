@@ -69,6 +69,96 @@ class DecodeGraphSet:
         tokens.copy_(logits[:, -1, :].argmax(dim=-1))
         lengths += 1
 
+    def _suffix_step(self, entry: dict) -> None:
+        """One warm-prefill step: the (padded) 16-token suffix of a sequence
+        whose prefix is fully cached runs as a batch-16 decode step. Row i
+        carries per-row length prefix_len + i + 1, so the paged attention
+        kernel's ordinary per-sequence masking yields exactly the causal
+        staircase over (cached prefix + suffix rows <= i); all 16 rows' K/V
+        are scattered into the pool before attention runs, and the sampled
+        next token is read from the last REAL row (padding rows write into
+        the scratch block and are ignored)."""
+        logits = self.model(
+            entry["tokens"].unsqueeze(1),
+            entry["positions"].unsqueeze(1),
+            "decode",
+            self.pool,
+            [],
+            last_only=True,
+            decode_ctx=(entry["bt"], entry["lengths"], entry["slots"]),
+            max_position=self.max_position,
+        )
+        last = logits[:, -1, :].index_select(0, entry["last_idx"])
+        entry["out_token"].copy_(last.argmax(dim=-1))
+
+    def get_suffix(self) -> dict:
+        """Persistent graph for warm short-suffix prefill (suffix always in
+        1..block_size when the radix cache holds every full block)."""
+        entry = self.entries.get("suffix")
+        if entry is not None:
+            return entry
+
+        n = self.pool.block_size
+        device = self.device
+        scratch_slots = self.scratch_block * n + torch.arange(n, device=device) % n
+        entry = {
+            "tokens": torch.zeros(n, dtype=torch.long, device=device),
+            "positions": torch.zeros(n, dtype=torch.long, device=device),
+            "lengths": torch.ones(n, dtype=torch.long, device=device),
+            "slots": scratch_slots.clone(),
+            "bt": torch.full((n, self.table_width), self.scratch_block, dtype=torch.long, device=device),
+            "last_idx": torch.zeros(1, dtype=torch.long, device=device),
+            "out_token": torch.zeros(1, dtype=torch.long, device=device),
+        }
+
+        side = torch.cuda.Stream()
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):
+            for _ in range(2):
+                self._suffix_step(entry)
+        torch.cuda.current_stream().wait_stream(side)
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, pool=self.mempool):
+            self._suffix_step(entry)
+
+        entry["graph"] = graph
+        self.entries["suffix"] = entry
+        return entry
+
+    def run_suffix_prefill(self, suffix_ids: list[int], prefix_len: int, block_ids: list[int]) -> "torch.Tensor":
+        """Seed the suffix-graph buffers from real state and replay. Returns
+        the (1,) next-token tensor (caller must clone before reuse).
+        Assumes prefix_len is block-aligned (radix guarantees it) so the
+        whole suffix lands in a single freshly-reserved block."""
+        entry = self.get_suffix()
+        n = self.pool.block_size
+        k = len(suffix_ids)
+        device = self.device
+        new_block = block_ids[prefix_len // n]
+
+        tokens = torch.zeros(n, dtype=torch.long)
+        tokens[:k] = torch.tensor(suffix_ids, dtype=torch.long)
+        positions = torch.zeros(n, dtype=torch.long)
+        positions[:k] = torch.arange(prefix_len, prefix_len + k)
+        lengths = torch.ones(n, dtype=torch.long)
+        lengths[:k] = torch.arange(prefix_len + 1, prefix_len + k + 1)
+        slots = self.scratch_block * n + torch.arange(n, dtype=torch.long) % n
+        slots[:k] = new_block * n + torch.arange(k, dtype=torch.long)
+
+        entry["tokens"].copy_(tokens.to(device, non_blocking=True))
+        entry["positions"].copy_(positions.to(device, non_blocking=True))
+        entry["lengths"].copy_(lengths.to(device, non_blocking=True))
+        entry["slots"].copy_(slots.to(device, non_blocking=True))
+        entry["last_idx"].fill_(k - 1)
+        nb = len(block_ids)
+        bt_row = torch.tensor(block_ids, dtype=torch.long, device=device)
+        entry["bt"][:k, :nb].copy_(bt_row.unsqueeze(0).expand(k, nb))
+        entry["bt"][:k, nb:].fill_(self.scratch_block)
+
+        entry["graph"].replay()
+        return entry["out_token"]
+
     def get(self, batch: int) -> dict:
         entry = self.entries.get(batch)
         if entry is not None:
