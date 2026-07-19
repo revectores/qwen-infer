@@ -18,6 +18,8 @@ Two implementations are provided:
   reading each block straight out of the pool by block id.
 """
 
+import os
+
 import torch
 
 try:
@@ -285,7 +287,10 @@ if _TRITON_AVAILABLE:
     # lose (0.51x at b8xs1024, 0.87x at b4xs2048) because per-split ranges
     # get too small to amortize the second-pass reduction.
     _SPLIT_MIN_BLOCKS = 160
-    _NUM_SPLITS = 8
+    # Split count and warp config are env-tunable: both change fp reduction
+    # grouping/order (numerics knobs as much as performance knobs).
+    _NUM_SPLITS = int(os.environ.get("QWEN_NUM_SPLITS", "8"))
+    _KERNEL_WARPS = int(os.environ.get("QWEN_KERNEL_WARPS", "1"))
 
     def _decode_triton_split(
         q: torch.Tensor,
@@ -328,7 +333,7 @@ if _TRITON_AVAILABLE:
             NUM_SPLITS=splits,
             BLOCK_SIZE=block_size,
             HEAD_DIM=head_dim,
-            num_warps=1,
+            num_warps=_KERNEL_WARPS,
             num_stages=1,
         )
         _paged_decode_combine_kernel[(batch, n_heads)](

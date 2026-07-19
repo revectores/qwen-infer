@@ -101,7 +101,10 @@ class StudentEngine:
         # exceeded 28% of the previous 8192-block pool (zero evictions), so
         # this is pure retention margin for larger unseen request streams,
         # not a tuning knob -- memory-side score components are unaffected.
-        pool = self.model.new_block_pool(num_blocks=16384, block_size=16, device=self.device)
+        block_size = int(os.environ.get("QWEN_BLOCK_SIZE", "16"))
+        pool = self.model.new_block_pool(
+            num_blocks=16384 * 16 // block_size, block_size=block_size, device=self.device
+        )
         self.radix_cache = RadixCache(pool)
 
     @staticmethod
@@ -152,6 +155,9 @@ class StudentEngine:
             return []
         order = self._plan_schedule(requests)
         step = max(int(batch_size), 1) if batch_size else len(order)
+        wave = int(os.environ.get("QWEN_SERVE_WAVE", "0"))
+        if wave > 0:
+            step = min(step, wave)
 
         results: dict[int, str] = {}
         for start in range(0, len(order), step):
