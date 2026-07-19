@@ -58,6 +58,7 @@ def generate(
     device: str = "cpu",
     block_size: int = 16,
     radix_cache: RadixCache | None = None,
+    max_new_tokens_list: list[int] | None = None,
 ) -> list[str]:
     """Per-sequence paged-KV-cache generation: prefill runs one sequence at a
     time (no padding needed -- each sequence keeps its own true length), then
@@ -69,15 +70,25 @@ def generate(
     only the new suffix is actually run through the model. Without it, a
     fresh ephemeral pool is created and freed within this single call, same
     as before RadixAttention support existed.
+
+    `max_new_tokens_list` optionally gives each sequence its own new-token
+    budget (a request-stream scheduler batches requests with different
+    budgets into one call); sequences drop out of the decode batch as they
+    reach their individual limit. When omitted, every sequence uses
+    `params.max_new_tokens`, exactly as before.
     """
     params = params or SamplingParams()
     dtype = next(model.parameters()).dtype
 
     prompt_ids = [tokenizer.encode(p) for p in prompts]
+    limits = list(max_new_tokens_list) if max_new_tokens_list is not None else [params.max_new_tokens] * len(prompt_ids)
+    if len(limits) != len(prompt_ids):
+        raise ValueError(f"max_new_tokens_list has {len(limits)} entries for {len(prompt_ids)} prompts")
+    limits = [max(int(lim), 1) for lim in limits]
 
     if radix_cache is None:
         pool = model.new_block_pool(
-            num_blocks=_estimate_num_blocks([len(ids) for ids in prompt_ids], params.max_new_tokens, block_size),
+            num_blocks=_estimate_num_blocks([len(ids) for ids in prompt_ids], max(limits), block_size),
             block_size=block_size,
             dtype=dtype,
             device=device,
@@ -139,7 +150,8 @@ def generate(
     eos_ids = set(tokenizer.eos_token_ids)
     active = list(range(len(prompt_ids)))
 
-    for _ in range(params.max_new_tokens - 1):
+    for _ in range(max(limits) - 1):
+        active = [i for i in active if len(generated_tokens[i]) < limits[i]]
         if not params.ignore_eos:
             active = [i for i in active if generated_tokens[i][-1] not in eos_ids]
         if not active:

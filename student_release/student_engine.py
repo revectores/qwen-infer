@@ -67,6 +67,85 @@ class StudentEngine:
         pool = self.model.new_block_pool(num_blocks=8192, block_size=16, device=self.device)
         self.radix_cache = RadixCache(pool)
 
+    @staticmethod
+    def _plan_schedule(requests: list[dict]) -> list[int]:
+        """Order a request stream for execution.
+
+        Requests sharing a group id are placed back-to-back (the first
+        member's prefill inserts its prompt blocks into the radix cache, so
+        every later member's shared prefix is a cache hit instead of a
+        recompute), members run in arrival order, and groups run
+        highest-priority-first, then earliest-arrival-first.
+        """
+        groups: dict[str, list[int]] = {}
+        for idx, req in enumerate(requests):
+            key = str(req.get("group_id") or "") or f"solo:{idx}"
+            groups.setdefault(key, []).append(idx)
+
+        def arrival(i: int) -> float:
+            try:
+                return float(requests[i].get("arrival_time_ms") or 0.0)
+            except (TypeError, ValueError):
+                return 0.0
+
+        def priority(i: int) -> int:
+            try:
+                return int(requests[i].get("priority") or 0)
+            except (TypeError, ValueError):
+                return 0
+
+        for members in groups.values():
+            members.sort(key=lambda i: (arrival(i), i))
+        ordered = sorted(
+            groups.values(),
+            key=lambda members: (-max(priority(i) for i in members), min(arrival(i) for i in members), members[0]),
+        )
+        return [i for members in ordered for i in members]
+
+    def serve_requests(self, requests: list[dict], batch_size: int | None = None) -> list[dict]:
+        """Request-stream interface: schedule and run a whole stream of
+        requests, returning one {request_id, generated_text} dict per input.
+
+        All requests (or chunks of `batch_size` when the caller passes one)
+        run as a single batched generate call -- every sequence decodes in
+        the same batched step loop, with its own per-request new-token
+        budget -- instead of many small sequential calls.
+        """
+        if not requests:
+            return []
+        order = self._plan_schedule(requests)
+        step = max(int(batch_size), 1) if batch_size else len(order)
+
+        results: dict[int, str] = {}
+        for start in range(0, len(order), step):
+            chunk_idx = order[start : start + step]
+            chunk = [requests[i] for i in chunk_idx]
+            chat_prompts = [
+                self.tokenizer.apply_chat_template(
+                    [{"role": "user", "content": str(req["prompt"])}], add_generation_prompt=True
+                )
+                for req in chunk
+            ]
+            limits = [max(int(req.get("max_new_tokens") or 128), 1) for req in chunk]
+            ignore_eos = all(bool(req.get("ignore_eos", True)) for req in chunk)
+            params = SamplingParams(max_new_tokens=max(limits), greedy=True, ignore_eos=ignore_eos)
+            outputs = run_qwen_generate(
+                self.model,
+                self.tokenizer,
+                chat_prompts,
+                params,
+                device=self.device,
+                radix_cache=self.radix_cache,
+                max_new_tokens_list=limits,
+            )
+            for i, text in zip(chunk_idx, outputs):
+                results[i] = text
+
+        return [
+            {"request_id": str(req.get("request_id", idx)), "generated_text": results[idx]}
+            for idx, req in enumerate(requests)
+        ]
+
     def generate(
         self,
         prompts: list[str],
