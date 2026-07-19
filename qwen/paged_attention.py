@@ -166,7 +166,6 @@ if _TRITON_AVAILABLE:
         n_rep,
         sm_scale,
         NUM_SPLITS: tl.constexpr,
-        BLOCKS_PER_SPLIT: tl.constexpr,
         BLOCK_SIZE: tl.constexpr,
         HEAD_DIM: tl.constexpr,
     ):
@@ -183,7 +182,13 @@ if _TRITON_AVAILABLE:
 
         seq_len = tl.load(seq_lens_ptr + batch_idx)
         num_blocks = (seq_len + BLOCK_SIZE - 1) // BLOCK_SIZE
-        start_b = split_idx * BLOCKS_PER_SPLIT
+        # Runtime split sizing: each sequence divides ITS OWN block count
+        # across the splits (load-balanced for mixed-length batches), and the
+        # loop bound is a runtime value -- so the block-table tensor can be
+        # arbitrarily wide (a persistent CUDA-graph buffer) at zero cost.
+        blocks_per_split = (num_blocks + NUM_SPLITS - 1) // NUM_SPLITS
+        start_b = split_idx * blocks_per_split
+        end_b = tl.minimum(start_b + blocks_per_split, num_blocks)
 
         d_offsets = tl.arange(0, HEAD_DIM)
         q = tl.load(q_ptr + batch_idx * stride_qb + head_idx * stride_qh + d_offsets).to(tl.float32)
@@ -193,10 +198,8 @@ if _TRITON_AVAILABLE:
         acc = tl.zeros([HEAD_DIM], dtype=tl.float32)
         t_offsets = tl.arange(0, BLOCK_SIZE)
 
-        for bo in range(0, BLOCKS_PER_SPLIT):
-            b = start_b + bo
-            valid_block = b < num_blocks
-            block_id = tl.load(block_tables_ptr + batch_idx * stride_btb + b, mask=valid_block, other=0)
+        for b in range(start_b, end_b):
+            block_id = tl.load(block_tables_ptr + batch_idx * stride_btb + b)
 
             tok_mask = (t_offsets + b * BLOCK_SIZE) < seq_len
 
@@ -207,19 +210,19 @@ if _TRITON_AVAILABLE:
                 + kv_head_idx * stride_kb_head
                 + d_offsets[None, :]
             )
-            k = tl.load(k_ptrs, mask=(tok_mask & valid_block)[:, None], other=0.0).to(tl.float32)
+            k = tl.load(k_ptrs, mask=tok_mask[:, None], other=0.0).to(tl.float32)
 
             scores = tl.sum(q[None, :] * k, axis=1) * sm_scale
-            scores = tl.where(tok_mask & valid_block, scores, float("-inf"))
+            scores = tl.where(tok_mask, scores, float("-inf"))
 
             block_max = tl.max(scores, axis=0)
             new_max = tl.maximum(m_i, block_max)
-            # A fully-masked block leaves new_max at -inf; exp(-inf - -inf)
-            # is NaN, so pin alpha/p to safe values until a real score shows.
+            # exp(-inf - -inf) is NaN: pin alpha until a real score shows
+            # (first loop iteration has m_i = -inf).
             new_max_safe = tl.where(new_max == float("-inf"), 0.0, new_max)
             alpha = tl.where(m_i == float("-inf"), 0.0, tl.exp(m_i - new_max_safe))
             p = tl.exp(scores - new_max_safe)
-            p = tl.where(tok_mask & valid_block, p, 0.0)
+            p = tl.where(tok_mask, p, 0.0)
 
             v_ptrs = (
                 v_pool_ptr
@@ -228,7 +231,7 @@ if _TRITON_AVAILABLE:
                 + kv_head_idx * stride_vb_head
                 + d_offsets[None, :]
             )
-            v = tl.load(v_ptrs, mask=(tok_mask & valid_block)[:, None], other=0.0).to(tl.float32)
+            v = tl.load(v_ptrs, mask=tok_mask[:, None], other=0.0).to(tl.float32)
 
             l_i = l_i * alpha + tl.sum(p, axis=0)
             acc = acc * alpha + tl.sum(p[:, None] * v, axis=0)
@@ -295,9 +298,7 @@ if _TRITON_AVAILABLE:
         sm_scale: float,
     ) -> torch.Tensor:
         batch, n_heads, head_dim = q.shape
-        max_blocks = block_tables.shape[1]
         splits = _NUM_SPLITS
-        blocks_per_split = (max_blocks + splits - 1) // splits
         out = torch.empty_like(q)
 
         part_m = torch.empty(batch * n_heads * splits, dtype=torch.float32, device=q.device)
@@ -325,7 +326,6 @@ if _TRITON_AVAILABLE:
             n_rep,
             sm_scale,
             NUM_SPLITS=splits,
-            BLOCKS_PER_SPLIT=blocks_per_split,
             BLOCK_SIZE=block_size,
             HEAD_DIM=head_dim,
             num_warps=1,
@@ -356,10 +356,26 @@ if _TRITON_AVAILABLE:
         n_rep: int,
         sm_scale: float,
     ) -> torch.Tensor:
+        # The split path is now the only CUDA path: with runtime per-sequence
+        # loop bounds its cost tracks each sequence's true length (no longer
+        # the table width), and using ONE kernel everywhere keeps numerics
+        # identical between CUDA-graph-captured decode (which needs a wide
+        # static block table) and eager decode. The single-pass kernel below
+        # is retained as a comparison baseline for microbenchmarks only.
+        return _decode_triton_split(q, k_pool, v_pool, block_tables, seq_lens, block_size, n_rep, sm_scale)
+
+    def _decode_triton_single(
+        q: torch.Tensor,
+        k_pool: torch.Tensor,
+        v_pool: torch.Tensor,
+        block_tables: torch.Tensor,
+        seq_lens: torch.Tensor,
+        block_size: int,
+        n_rep: int,
+        sm_scale: float,
+    ) -> torch.Tensor:
         batch, n_heads, head_dim = q.shape
         max_blocks = block_tables.shape[1]
-        if max_blocks >= _SPLIT_MIN_BLOCKS:
-            return _decode_triton_split(q, k_pool, v_pool, block_tables, seq_lens, block_size, n_rep, sm_scale)
         out = torch.empty_like(q)
 
         grid = (batch, n_heads)
