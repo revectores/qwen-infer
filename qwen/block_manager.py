@@ -50,6 +50,16 @@ class BlockPool:
         self._free_blocks: list[int] = list(range(num_blocks))
         self._ref_counts: list[int] = [0] * num_blocks
 
+        # H2O importance score per physical block: a running total of the
+        # softmax probability mass (summed over every layer, head, and
+        # decode step so far) that has ever been assigned to this block.
+        # Only ever written to during decode (see paged_attention.py);
+        # prefill doesn't touch it, matching H2O's scope as a decode-time
+        # eviction technique. Zeroed whenever a block is (re)allocated, so a
+        # freed-and-reused physical block never inherits a stale score from
+        # whatever previously lived there.
+        self.h2o_scores = torch.zeros(num_blocks, dtype=torch.float32, device=device)
+
     def allocate(self, n: int) -> list[int]:
         if len(self._free_blocks) < n:
             raise RuntimeError(
@@ -60,6 +70,7 @@ class BlockPool:
         allocated = [self._free_blocks.pop() for _ in range(n)]
         for block_id in allocated:
             self._ref_counts[block_id] = 1
+        self.h2o_scores[torch.tensor(allocated, dtype=torch.long, device=self.h2o_scores.device)] = 0.0
         return allocated
 
     def free(self, block_ids: list[int]) -> None:

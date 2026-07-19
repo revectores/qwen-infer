@@ -2,6 +2,7 @@ from dataclasses import dataclass
 
 import torch
 
+from . import h2o_eviction
 from .block_manager import BlockTable
 from .model import QwenForCausalLM
 from .radix_cache import RadixCache
@@ -157,6 +158,15 @@ def generate(
         for table in step_tables:
             table.length += 1
 
+        for i in active:
+            h2o_eviction.maybe_evict(
+                pool,
+                tables[i],
+                tree_owned_blocks_per_seq[i],
+                model.config.h2o_budget_tokens,
+                model.config.h2o_sink_blocks,
+            )
+
         sampled = _sample_next_token(logits[:, -1, :], params)
         for j, i in enumerate(active):
             next_tokens[i] = sampled[j : j + 1]
@@ -177,7 +187,7 @@ def generate(
     for i, table in enumerate(tables):
         if radix_cache is not None:
             radix_cache.release(matched_nodes_per_seq[i])
-            pool.free(table.block_ids[tree_owned_blocks_per_seq[i] :])
+            pool.free([b for b in table.block_ids[tree_owned_blocks_per_seq[i] :] if b != h2o_eviction.EVICTED])
         else:
-            pool.free(table.block_ids)
+            pool.free([b for b in table.block_ids if b != h2o_eviction.EVICTED])
     return outputs

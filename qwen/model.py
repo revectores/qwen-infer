@@ -177,6 +177,7 @@ class Attention(nn.Module):
                 pool.block_size,
                 self.n_rep,
                 self.sm_scale,
+                pool.h2o_scores,
             )
             out = out.view(bsz, 1, -1)
         return self.o_proj(out)
@@ -222,13 +223,34 @@ class QwenModel(nn.Module):
 
         decode_ctx = None
         if mode == "decode":
-            max_blocks = max(len(t.block_ids) for t in block_tables)
+            # H2O eviction (see h2o_eviction.py) marks evicted slots with the
+            # sentinel -1 rather than removing them from table.block_ids (so
+            # BlockTable's own length-indexed write/reserve bookkeeping stays
+            # untouched). Filter those out here before handing the block list
+            # to the (otherwise unmodified) paged decode kernel -- same
+            # "kept_ids + synthesized seq_len" mechanism the other three
+            # sparse-attention branches use, just with "!= -1" as the keep
+            # condition instead of a window/stride/sink test. Every non-hole
+            # kept block is guaranteed full except the true last one (the
+            # live block is never evicted), so this formula is exact.
+            block_size = pool.block_size
+            kept_ids_per_seq: list[list[int]] = []
+            synth_lengths: list[int] = []
+            for t in block_tables:
+                total_slots = len(t.block_ids)
+                true_length = t.length + 1
+                last_block_fill = true_length - (total_slots - 1) * block_size
+                kept_ids = [bid for bid in t.block_ids if bid != -1]
+                n_kept = len(kept_ids)
+                kept_ids_per_seq.append(kept_ids)
+                synth_lengths.append((n_kept - 1) * block_size + last_block_fill)
+            max_blocks = max(len(ids) for ids in kept_ids_per_seq)
             block_tables_tensor = torch.tensor(
-                [t.block_ids + [0] * (max_blocks - len(t.block_ids)) for t in block_tables],
+                [ids + [0] * (max_blocks - len(ids)) for ids in kept_ids_per_seq],
                 dtype=torch.long,
                 device=x.device,
             )
-            lengths_tensor = torch.tensor([t.length + 1 for t in block_tables], dtype=torch.long, device=x.device)
+            lengths_tensor = torch.tensor(synth_lengths, dtype=torch.long, device=x.device)
             decode_ctx = (block_tables_tensor, lengths_tensor)
 
         for layer in self.layers:

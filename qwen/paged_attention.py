@@ -38,8 +38,20 @@ def _decode_reference(
     block_size: int,
     n_rep: int,
     sm_scale: float,
+    block_scores: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """q: (batch, n_heads, head_dim). Returns (batch, n_heads, head_dim)."""
+    """q: (batch, n_heads, head_dim). Returns (batch, n_heads, head_dim).
+
+    If `block_scores` (shape (num_physical_blocks,)) is given, accumulates
+    each block's H2O importance score into it: the softmax probability mass
+    assigned to that block this step, summed over every query head (a
+    single shared score per physical block, since eviction removes a block
+    for every head/kv-head at once -- there's no way to evict "for just one
+    head" given our block-shared storage layout). This is a plain one-shot
+    softmax (no online-softmax rescaling needed here, unlike the Triton
+    kernel), and serves as the correctness oracle for that kernel's
+    equivalent (rescaled, streaming) score accumulation.
+    """
     batch, n_heads, head_dim = q.shape
     n_kv_heads = k_pool.shape[2]
     outputs = torch.empty_like(q)
@@ -60,6 +72,13 @@ def _decode_reference(
         out = torch.einsum("hs,hsd->hd", probs, v)
         outputs[i] = out.to(q.dtype)
 
+        if block_scores is not None:
+            prob_sum = probs.sum(dim=0)  # sum over heads -> (seq_len,)
+            padded = torch.zeros(num_blocks * block_size, device=probs.device, dtype=probs.dtype)
+            padded[:seq_len] = prob_sum
+            block_sums = padded.view(num_blocks, block_size).sum(dim=1)  # (num_blocks,)
+            block_scores.index_add_(0, ids, block_sums.to(block_scores.dtype))
+
     return outputs
 
 
@@ -73,6 +92,7 @@ if _TRITON_AVAILABLE:
         block_tables_ptr,
         seq_lens_ptr,
         out_ptr,
+        block_scores_ptr,
         stride_qb,
         stride_qh,
         stride_kb_block,
@@ -104,6 +124,18 @@ if _TRITON_AVAILABLE:
         l_i = 0.0
         acc = tl.zeros([HEAD_DIM], dtype=tl.float32)
         t_offsets = tl.arange(0, BLOCK_SIZE)
+
+        # H2O importance-score bookkeeping: block_raw_scores[b] holds this
+        # (batch, head)'s unnormalized probability mass assigned to logical
+        # block b so far, kept in the SAME online-softmax rescaling as l_i/
+        # acc (multiplied by the same `alpha` every iteration -- an earlier
+        # block's raw mass has to be rescaled every time a new, larger max
+        # is seen, exactly like l_i/acc already are). Normalizing by the
+        # final l_i at the end (once the true softmax denominator is known)
+        # gives each block's exact fraction of this query's total attention
+        # mass, matching what a one-shot (non-online) softmax would give.
+        block_range = tl.arange(0, MAX_BLOCKS)
+        block_raw_scores = tl.zeros([MAX_BLOCKS], dtype=tl.float32)
 
         for b in range(0, MAX_BLOCKS):
             valid_block = b < num_blocks
@@ -137,12 +169,26 @@ if _TRITON_AVAILABLE:
             )
             v = tl.load(v_ptrs, mask=(tok_mask & valid_block)[:, None], other=0.0).to(tl.float32)
 
-            l_i = l_i * alpha + tl.sum(p, axis=0)
+            p_sum = tl.sum(p, axis=0)
+            block_raw_scores = block_raw_scores * alpha + tl.where(block_range == b, p_sum, 0.0)
+
+            l_i = l_i * alpha + p_sum
             acc = acc * alpha + tl.sum(p[:, None] * v, axis=0)
             m_i = new_max
 
         acc = acc / l_i
         tl.store(out_ptr + batch_idx * stride_ob + head_idx * stride_oh + d_offsets, acc.to(out_ptr.dtype.element_ty))
+
+        # Scatter this query head's contribution into the persistent,
+        # cross-layer, cross-head, cross-step running total for each
+        # physical block -- every grid program (batch, head) that reads a
+        # given physical block id adds to the same address, hence atomic.
+        block_final_scores = block_raw_scores / l_i
+        for b in range(0, MAX_BLOCKS):
+            valid_block = b < num_blocks
+            block_id = tl.load(block_tables_ptr + batch_idx * stride_btb + b, mask=valid_block, other=0)
+            score_b = tl.sum(tl.where(block_range == b, block_final_scores, 0.0))
+            tl.atomic_add(block_scores_ptr + block_id, score_b, mask=valid_block)
 
     def _decode_triton(
         q: torch.Tensor,
@@ -153,6 +199,7 @@ if _TRITON_AVAILABLE:
         block_size: int,
         n_rep: int,
         sm_scale: float,
+        block_scores: torch.Tensor,
     ) -> torch.Tensor:
         batch, n_heads, head_dim = q.shape
         max_blocks = block_tables.shape[1]
@@ -166,6 +213,7 @@ if _TRITON_AVAILABLE:
             block_tables,
             seq_lens,
             out,
+            block_scores,
             q.stride(0),
             q.stride(1),
             k_pool.stride(0),
@@ -195,8 +243,9 @@ def paged_attention_decode(
     block_size: int,
     n_rep: int,
     sm_scale: float,
+    block_scores: torch.Tensor,
     force_reference: bool = False,
 ) -> torch.Tensor:
     if q.is_cuda and _TRITON_AVAILABLE and not force_reference:
-        return _decode_triton(q, k_pool, v_pool, block_tables, seq_lens, block_size, n_rep, sm_scale)
-    return _decode_reference(q, k_pool, v_pool, block_tables, seq_lens, block_size, n_rep, sm_scale)
+        return _decode_triton(q, k_pool, v_pool, block_tables, seq_lens, block_size, n_rep, sm_scale, block_scores)
+    return _decode_reference(q, k_pool, v_pool, block_tables, seq_lens, block_size, n_rep, sm_scale, block_scores)
