@@ -53,13 +53,23 @@ def apply_rotary_pos_emb(q, k, cos, sin):
 
 
 class Attention(nn.Module):
-    """Attention with a real paged KV cache.
+    """Attention with a real paged KV cache, plus block-granular sliding-window
+    sparsity: every query only attends to keys within the last
+    `window_tokens` tokens (rounded up to whole blocks -- our KV storage is
+    already block-based, so sparsity is expressed as "which blocks get
+    read", never a partial block).
 
     Prefill (mode="prefill"): a single fresh sequence (batch=1) is processed
-    with ordinary causal SDPA over its own just-computed K/V, which are then
-    written into the sequence's newly-allocated blocks in one vectorized
-    scatter (plus one small write for a partial trailing block) -- not a
-    Python loop per block.
+    with causal SDPA over its own just-computed K/V, using an explicit
+    banded-causal mask so cached-prefix reuse (RadixAttention) and windowing
+    compose correctly. Only the windowed tail of any cached prefix is
+    actually gathered (real memory/compute reduction on long cached
+    prefixes); a fresh, uncached long prompt's own suffix is still one dense
+    masked SDPA call -- the mask makes the output correct/sparse-equivalent
+    but does not reduce prefill FLOPs in that case (see commit message for
+    why: pure-PyTorch chunking to skip masked regions was already found to
+    be slower than one big masked SDPA call for our sequence lengths, in
+    the flash-attention-pytorch experiment).
 
     Decode (mode="decode"): one new token per active sequence in the batch.
     The new K/V are written into each sequence's current block, then
@@ -67,6 +77,11 @@ class Attention(nn.Module):
     sequence's blocks directly from the shared pool via its block table --
     blocks are not gathered into one contiguous per-sequence tensor first
     (on CUDA; the non-CUDA fallback does gather, since SDPA requires it).
+    The block table handed to the kernel is pre-sliced to only the last
+    `window_blocks` blocks (see QwenModel.forward), so the kernel's
+    per-step cost is bounded regardless of how long the sequence has grown
+    -- no kernel changes needed, since it already treats "whatever blocks
+    it's given" as the whole sequence.
     """
 
     def __init__(self, config: QwenConfig, layer_idx: int):
@@ -77,6 +92,7 @@ class Attention(nn.Module):
         self.head_dim = config.head_dim
         self.n_rep = self.n_heads // self.n_kv_heads
         self.sm_scale = self.head_dim**-0.5
+        self.window_tokens = config.sliding_window_tokens
 
         self.q_proj = nn.Linear(config.hidden_size, self.n_heads * self.head_dim, bias=True)
         self.k_proj = nn.Linear(config.hidden_size, self.n_kv_heads * self.head_dim, bias=True)
@@ -107,26 +123,55 @@ class Attention(nn.Module):
                 v[n_full * block_size :],
             )
 
-    def _gather_prefix_kv(self, pool: BlockPool, table: BlockTable, prefix_len: int) -> tuple[torch.Tensor, torch.Tensor]:
-        num_blocks = prefix_len // pool.block_size
-        ids = torch.tensor(table.block_ids[:num_blocks], dtype=torch.long, device=pool.k_pool[self.layer_idx].device)
-        k = pool.k_pool[self.layer_idx][ids].reshape(prefix_len, -1, self.head_dim)  # (prefix_len, n_kv_heads, head_dim)
-        v = pool.v_pool[self.layer_idx][ids].reshape(prefix_len, -1, self.head_dim)
-        return k, v
+    def _window_blocks(self, pool: BlockPool) -> int:
+        return max(1, (self.window_tokens + pool.block_size - 1) // pool.block_size)
 
-    @staticmethod
-    def _staircase_mask(prefix_len: int, suffix_len: int, dtype, device) -> torch.Tensor:
-        """Additive bias so suffix query i (the (prefix_len+i)-th token
-        overall) attends to keys [0, prefix_len+i] inclusive -- ordinary
-        causal masking, just offset by an already-cached prefix. PyTorch's
-        is_causal=True does NOT do this for rectangular (L != S) inputs (it
-        top-left-aligns instead, verified empirically), so it's built
-        explicitly here rather than relying on that flag."""
-        total = prefix_len + suffix_len
+    def _gather_prefix_kv(
+        self, pool: BlockPool, table: BlockTable, prefix_len: int
+    ) -> tuple[torch.Tensor, torch.Tensor, int, int]:
+        """Gathers only the windowed tail of the cached prefix (block-aligned
+        -- prefix_len is always a whole number of blocks, set by generate.py).
+        Returns (k, v, col_abs_start, windowed_prefix_len): col_abs_start is
+        the absolute token position the gathered slice begins at, needed by
+        the caller to build a window-aware mask in absolute coordinates."""
+        total_blocks = prefix_len // pool.block_size
+        window_blocks = self._window_blocks(pool)
+        n_kept = min(total_blocks, window_blocks)
+        start_block = total_blocks - n_kept
+        windowed_prefix_len = n_kept * pool.block_size
+        ids = torch.tensor(
+            table.block_ids[start_block:total_blocks], dtype=torch.long, device=pool.k_pool[self.layer_idx].device
+        )
+        k = pool.k_pool[self.layer_idx][ids].reshape(windowed_prefix_len, -1, self.head_dim)
+        v = pool.v_pool[self.layer_idx][ids].reshape(windowed_prefix_len, -1, self.head_dim)
+        return k, v, start_block * pool.block_size, windowed_prefix_len
+
+    def _windowed_staircase_mask(
+        self,
+        col_abs_start: int,
+        total_cols: int,
+        suffix_len: int,
+        prefix_len_abs: int,
+        dtype,
+        device,
+    ) -> torch.Tensor:
+        """Additive bias so suffix query i (absolute position prefix_len_abs+i)
+        attends to keys at absolute position p iff p <= prefix_len_abs+i
+        (ordinary causal, offset by an already-cached prefix -- PyTorch's
+        is_causal=True does NOT do this for rectangular (L != S) inputs, it
+        top-left-aligns instead, verified empirically) AND p >
+        prefix_len_abs+i - window_tokens (the sliding-window band, in exact
+        token units). col_abs_start lets the caller's key columns start at
+        any absolute offset (e.g. a windowed/truncated prefix gather), so
+        this reduces exactly to plain windowed-causal masking when
+        col_abs_start=0, and to the original unwindowed staircase mask when
+        window_tokens is larger than the whole sequence."""
         row = torch.arange(suffix_len, device=device).unsqueeze(1)
-        col = torch.arange(total, device=device).unsqueeze(0)
-        allowed = col <= (prefix_len + row)
-        mask = torch.zeros(suffix_len, total, dtype=dtype, device=device)
+        col = torch.arange(total_cols, device=device).unsqueeze(0)
+        row_abs = prefix_len_abs + row
+        col_abs = col_abs_start + col
+        allowed = (col_abs <= row_abs) & (col_abs > row_abs - self.window_tokens)
+        mask = torch.zeros(suffix_len, total_cols, dtype=dtype, device=device)
         mask.masked_fill_(~allowed, float("-inf"))
         return mask
 
@@ -152,18 +197,21 @@ class Attention(nn.Module):
             if prefix_len > 0:
                 start_block = prefix_len // pool.block_size
                 self._write_prefill(pool, table, k_suffix, v_suffix, start_block=start_block)
-                k_prefix, v_prefix = self._gather_prefix_kv(pool, table, prefix_len)
+                k_prefix, v_prefix, col_abs_start, windowed_prefix_len = self._gather_prefix_kv(pool, table, prefix_len)
                 k_total = torch.cat([k_prefix, k_suffix], dim=0).transpose(0, 1).unsqueeze(0)
                 v_total = torch.cat([v_prefix, v_suffix], dim=0).transpose(0, 1).unsqueeze(0)
                 k_attn = k_total.repeat_interleave(self.n_rep, dim=1)
                 v_attn = v_total.repeat_interleave(self.n_rep, dim=1)
-                mask = self._staircase_mask(prefix_len, seq_len, q.dtype, q.device)
+                mask = self._windowed_staircase_mask(
+                    col_abs_start, windowed_prefix_len + seq_len, seq_len, prefix_len, q.dtype, q.device
+                )
                 out = F.scaled_dot_product_attention(q, k_attn, v_attn, attn_mask=mask)
             else:
                 self._write_prefill(pool, table, k_suffix, v_suffix)
                 k_attn = k.repeat_interleave(self.n_rep, dim=1)
                 v_attn = v.repeat_interleave(self.n_rep, dim=1)
-                out = F.scaled_dot_product_attention(q, k_attn, v_attn, is_causal=True)
+                mask = self._windowed_staircase_mask(0, seq_len, seq_len, 0, q.dtype, q.device)
+                out = F.scaled_dot_product_attention(q, k_attn, v_attn, attn_mask=mask)
             out = out.transpose(1, 2).contiguous().view(bsz, seq_len, -1)
         else:
             self._write_decode(pool, block_tables, k, v)
@@ -222,13 +270,28 @@ class QwenModel(nn.Module):
 
         decode_ctx = None
         if mode == "decode":
-            max_blocks = max(len(t.block_ids) for t in block_tables)
+            # Sliding-window sparsity: slice each table down to only its last
+            # `window_blocks` blocks before handing it to the (unmodified)
+            # paged decode kernel -- the kernel treats "whatever blocks it's
+            # given" as the whole sequence, so this slice IS the sparse
+            # computation, with a per-step cost bounded by window_blocks
+            # regardless of how long the sequence has actually grown.
+            window_blocks = max(1, (self.config.sliding_window_tokens + pool.block_size - 1) // pool.block_size)
+            kept_ids_per_seq: list[list[int]] = []
+            windowed_lengths: list[int] = []
+            for t in block_tables:
+                total_blocks = len(t.block_ids)
+                n_kept = min(total_blocks, window_blocks)
+                skipped = total_blocks - n_kept
+                kept_ids_per_seq.append(t.block_ids[-n_kept:] if n_kept > 0 else [])
+                windowed_lengths.append((t.length + 1) - skipped * pool.block_size)
+            max_blocks = max(len(ids) for ids in kept_ids_per_seq)
             block_tables_tensor = torch.tensor(
-                [t.block_ids + [0] * (max_blocks - len(t.block_ids)) for t in block_tables],
+                [ids + [0] * (max_blocks - len(ids)) for ids in kept_ids_per_seq],
                 dtype=torch.long,
                 device=x.device,
             )
-            lengths_tensor = torch.tensor([t.length + 1 for t in block_tables], dtype=torch.long, device=x.device)
+            lengths_tensor = torch.tensor(windowed_lengths, dtype=torch.long, device=x.device)
             decode_ctx = (block_tables_tensor, lengths_tensor)
 
         for layer in self.layers:
