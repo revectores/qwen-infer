@@ -32,9 +32,21 @@ class QwenTokenizer:
         env = Environment(trim_blocks=True, lstrip_blocks=True)
         env.filters["tojson"] = _tojson_filter
         self._chat_template = env.from_string(tok_config["chat_template"])
+        self._encode_cache: dict[str, list[int]] = {}
 
     def encode(self, text: str) -> list[int]:
-        return self._tok.encode(text, add_special_tokens=False).ids
+        # Tokenization is pure (same string -> same ids) and re-encoding a
+        # multi-thousand-token prompt costs ~10ms of first-token latency, so
+        # memoize recent results. Bounded FIFO so a long-running engine does
+        # not accumulate every prompt it ever saw; a copy is returned since
+        # callers may slice/mutate the list.
+        cached = self._encode_cache.get(text)
+        if cached is None:
+            cached = self._tok.encode(text, add_special_tokens=False).ids
+            if len(self._encode_cache) >= 256:
+                self._encode_cache.pop(next(iter(self._encode_cache)))
+            self._encode_cache[text] = cached
+        return list(cached)
 
     def decode(self, ids: list[int], skip_special_tokens: bool = True) -> str:
         return self._tok.decode(ids, skip_special_tokens=skip_special_tokens)

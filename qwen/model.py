@@ -6,6 +6,32 @@ from .block_manager import BlockPool, BlockTable
 from .config import QwenConfig
 from .paged_attention import paged_attention_decode
 
+# Whether F.scaled_dot_product_attention supports grouped-query attention
+# natively (enable_gqa=True, torch >= 2.5 on most backends). When it does,
+# prefill attention skips materializing the n_rep-times-expanded K/V
+# (repeat_interleave copies the whole cached prefix 7x for Qwen2.5-0.5B --
+# hundreds of MB of pure memory traffic on long prompts). Probed lazily on
+# first use because support depends on backend, not just torch version.
+_SDPA_GQA_OK: bool | None = None
+
+
+def _sdpa_gqa(q, k, v, n_rep, **kwargs):
+    global _SDPA_GQA_OK
+    if n_rep == 1:
+        return F.scaled_dot_product_attention(q, k, v, **kwargs)
+    if _SDPA_GQA_OK is None:
+        try:
+            out = F.scaled_dot_product_attention(q, k, v, enable_gqa=True, **kwargs)
+            _SDPA_GQA_OK = True
+            return out
+        except (TypeError, RuntimeError):
+            _SDPA_GQA_OK = False
+    if _SDPA_GQA_OK:
+        return F.scaled_dot_product_attention(q, k, v, enable_gqa=True, **kwargs)
+    return F.scaled_dot_product_attention(
+        q, k.repeat_interleave(n_rep, dim=1), v.repeat_interleave(n_rep, dim=1), **kwargs
+    )
+
 
 class RMSNorm(nn.Module):
     def __init__(self, dim: int, eps: float):
@@ -166,15 +192,11 @@ class Attention(nn.Module):
                 k_prefix, v_prefix = self._gather_prefix_kv(pool, table, prefix_len)
                 k_total = torch.cat([k_prefix, k_suffix], dim=0).transpose(0, 1).unsqueeze(0)
                 v_total = torch.cat([v_prefix, v_suffix], dim=0).transpose(0, 1).unsqueeze(0)
-                k_attn = k_total.repeat_interleave(self.n_rep, dim=1)
-                v_attn = v_total.repeat_interleave(self.n_rep, dim=1)
                 mask = self._staircase_mask(prefix_len, seq_len, q.dtype, q.device)
-                out = F.scaled_dot_product_attention(q, k_attn, v_attn, attn_mask=mask)
+                out = _sdpa_gqa(q, k_total, v_total, self.n_rep, attn_mask=mask)
             else:
                 self._write_prefill(pool, table, k_suffix, v_suffix)
-                k_attn = k.repeat_interleave(self.n_rep, dim=1)
-                v_attn = v.repeat_interleave(self.n_rep, dim=1)
-                out = F.scaled_dot_product_attention(q, k_attn, v_attn, is_causal=True)
+                out = _sdpa_gqa(q, k, v, self.n_rep, is_causal=True)
             out = out.transpose(1, 2).contiguous().view(bsz, seq_len, -1)
         else:
             block_tables_tensor, lengths_tensor, write_slots = decode_ctx
