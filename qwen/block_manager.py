@@ -37,15 +37,18 @@ class BlockPool:
         self.head_dim = head_dim
         self.device = device
 
-        # (num_blocks, block_size, n_kv_heads, head_dim) per layer.
-        self.k_pool = [
-            torch.zeros(num_blocks, block_size, n_kv_heads, head_dim, dtype=dtype, device=device)
-            for _ in range(num_layers)
-        ]
-        self.v_pool = [
-            torch.zeros(num_blocks, block_size, n_kv_heads, head_dim, dtype=dtype, device=device)
-            for _ in range(num_layers)
-        ]
+        # One (num_layers, num_blocks, block_size, n_kv_heads, head_dim)
+        # tensor per side, with per-layer views. Every existing per-layer
+        # code path (writes, decode kernel, gathers) keeps indexing
+        # k_pool[layer] exactly as before -- a leading-dim slice is a
+        # contiguous view into the same storage -- while whole-prefix
+        # gathers can now hit all layers in ONE advanced-index op
+        # (k_all[:, ids]) instead of one per layer per K/V (48 kernel
+        # launches down to 2 for a 24-layer model).
+        self.k_all = torch.zeros(num_layers, num_blocks, block_size, n_kv_heads, head_dim, dtype=dtype, device=device)
+        self.v_all = torch.zeros(num_layers, num_blocks, block_size, n_kv_heads, head_dim, dtype=dtype, device=device)
+        self.k_pool = [self.k_all[i] for i in range(num_layers)]
+        self.v_pool = [self.v_all[i] for i in range(num_layers)]
 
         self._free_blocks: list[int] = list(range(num_blocks))
         self._ref_counts: list[int] = [0] * num_blocks

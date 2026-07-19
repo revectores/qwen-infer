@@ -212,8 +212,9 @@ class Attention(nn.Module):
         if mode == "prefill":
             table = block_tables[0]
             write_ids = prefix_ids = mask = None
+            k_prefix_all = v_prefix_all = grouped_mask = None
             if prefill_ctx is not None:
-                write_ids, prefix_ids, mask = prefill_ctx
+                write_ids, prefix_ids, mask, k_prefix_all, v_prefix_all, grouped_mask = prefill_ctx
             k_suffix = k[0].transpose(0, 1)  # (seq_len, n_kv_heads, head_dim)
             v_suffix = v[0].transpose(0, 1)
             # NOTE: K/V are expanded with repeat_interleave rather than
@@ -223,14 +224,24 @@ class Attention(nn.Module):
             if prefix_len > 0:
                 start_block = prefix_len // pool.block_size
                 self._write_prefill(pool, table, k_suffix, v_suffix, start_block=start_block, write_ids=write_ids)
-                k_prefix, v_prefix = self._gather_prefix_kv(pool, table, prefix_len, ids=prefix_ids)
+                if k_prefix_all is not None:
+                    k_prefix, v_prefix = k_prefix_all[self.layer_idx], v_prefix_all[self.layer_idx]
+                else:
+                    k_prefix, v_prefix = self._gather_prefix_kv(pool, table, prefix_len, ids=prefix_ids)
                 k_total = torch.cat([k_prefix, k_suffix], dim=0).transpose(0, 1).unsqueeze(0)
                 v_total = torch.cat([v_prefix, v_suffix], dim=0).transpose(0, 1).unsqueeze(0)
-                k_attn = k_total.repeat_interleave(self.n_rep, dim=1)
-                v_attn = v_total.repeat_interleave(self.n_rep, dim=1)
                 if mask is None:
                     mask = self._staircase_mask(prefix_len, seq_len, q.dtype, q.device)
-                out = F.scaled_dot_product_attention(q, k_attn, v_attn, attn_mask=mask)
+                if grouped_mask is not None:
+                    # Query-grouped GQA: q (1, H, L, d) -> (1, KV, n_rep*L, d)
+                    # rowwise-tiled mask; K/V stay at KV heads, no expansion.
+                    q_g = q.reshape(bsz, self.n_kv_heads, self.n_rep * seq_len, self.head_dim)
+                    out_g = F.scaled_dot_product_attention(q_g, k_total, v_total, attn_mask=grouped_mask)
+                    out = out_g.reshape(bsz, self.n_heads, seq_len, self.head_dim)
+                else:
+                    k_attn = k_total.repeat_interleave(self.n_rep, dim=1)
+                    v_attn = v_total.repeat_interleave(self.n_rep, dim=1)
+                    out = F.scaled_dot_product_attention(q, k_attn, v_attn, attn_mask=mask)
             else:
                 self._write_prefill(pool, table, k_suffix, v_suffix, write_ids=write_ids)
                 k_attn = k.repeat_interleave(self.n_rep, dim=1)
@@ -331,10 +342,27 @@ class QwenModel(nn.Module):
                     table.block_ids[start_block : start_block + n_full], dtype=torch.long, device=x.device
                 )
             prefix_ids = mask = None
+            k_prefix_all = v_prefix_all = grouped_mask = None
             if prefix_len > 0:
                 prefix_ids = torch.tensor(table.block_ids[:start_block], dtype=torch.long, device=x.device)
                 mask = Attention._staircase_mask(prefix_len, seq_len, x.dtype, x.device)
-            prefill_ctx = (write_ids, prefix_ids, mask)
+                # Gather the cached prefix K/V for ALL layers in one indexed
+                # read each (the pool is one (L, blocks, ...) tensor), instead
+                # of 2 gathers per layer inside the layer loop.
+                hd = self.config.head_dim
+                k_prefix_all = pool.k_all[:, prefix_ids].reshape(len(self.layers), prefix_len, -1, hd)
+                v_prefix_all = pool.v_all[:, prefix_ids].reshape(len(self.layers), prefix_len, -1, hd)
+                n_rep = self.config.num_attention_heads // self.config.num_key_value_heads
+                if n_rep > 1 and seq_len <= 64:
+                    # Short-suffix (warm cached-prefix) attention runs in
+                    # query-grouped GQA form: the n_rep q-heads of each kv
+                    # head are stacked into the query-length dim, so K/V are
+                    # never expanded n_rep-fold. The mask just tiles row-wise
+                    # (row r*seq_len + t is query head r, token t). Bounded
+                    # to small suffixes because the tiled mask is n_rep times
+                    # taller.
+                    grouped_mask = mask.repeat(n_rep, 1)
+            prefill_ctx = (write_ids, prefix_ids, mask, k_prefix_all, v_prefix_all, grouped_mask)
 
         for layer in self.layers:
             x = layer(x, cos, sin, mode, pool, block_tables, decode_ctx, prefix_len, prefill_ctx)
