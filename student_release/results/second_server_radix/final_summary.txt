@@ -1,0 +1,25 @@
+
+========================================================================
+INFERENCE OPTIMIZATION BENCHMARK RESULT
+========================================================================
+Score profile: vllm_reference_teacher_v7_component_tiered (full score speedup bar=1.60x)
+Model: ../models/Qwen2.5-0.5B-Instruct
+Runtime: host=10-23-224-42  gpu=NVIDIA GeForce RTX 2080 Ti  CUDA_VISIBLE_DEVICES=unset
+Config: device=cuda  dtype=float16  attn=sdpa  seed=0  local_files_only=True
+Workload: suites=long_context,decode_throughput,ttft_prefill,serving_schedule,mixed_serving,decode_cache_stress  limit=None  baseline=/root/qwen-infer/student_release/data/public_baseline_summary.json
+------------------------------------------------------------------------
+Long Context Correctness   28.50 / 30   partial=0.950  exact=0.933
+Decode TPS                 22.30 / 25   tps=129.4  speedup=0.58x  valid=1.000
+TTFT / Prefill Latency     19.03 / 20   avg=0.036s(0.98x)  p95=0.062s(1.02x)  buckets=4
+TTFT Breakdown             bucket_avg=11.34/12  bucket_p95= 5.69/6  quality=2.00/2  valid=1.000
+Serving / Scheduling        9.58 / 15   tps=129.1  speedup=0.30x  p95=8.111s  iface=generate
+Runtime Robustness         10.00 / 10   runtime=1.000  valid=0.958
+Diagnostics                not scored   batch_scale=3.60x  mixed_tps=64.3(0.64x)  prefix_shared=0.67x  copy_prefix=0.062
+Cache/Memory Diagnostic    not scored   cache_tps=146.1(1.27x)  growth=0.00 MB/100tok  extra=286 MB  cache_metric=peak_extra_fallback  cache_peak_saving=84.5%
+Realism Guard: OK
+Component Tiering         raw=89.41  before_cap=89.41  full_bar=1.60x
+------------------------------------------------------------------------
+FINAL SCORE: 89.41 / 100   CAP: 100
+SERVER/GPU: host=10-23-224-42 | gpu=NVIDIA GeForce RTX 2080 Ti | CUDA_VISIBLE_DEVICES=unset
+RUN CONFIG: model=../models/Qwen2.5-0.5B-Instruct | dtype=float16 | attn=sdpa | seed=0 | suites=long_context,decode_throughput,ttft_prefill,serving_schedule,mixed_serving,decode_cache_stress | limit=None
+========================================================================
