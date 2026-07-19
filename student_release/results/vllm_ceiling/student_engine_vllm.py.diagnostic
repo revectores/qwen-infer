@@ -1,0 +1,66 @@
+"""DIAGNOSTIC-ONLY engine: vLLM behind the StudentEngine interface.
+
+NOT a course submission -- this deliberately violates the strict track's
+central rule (no prebuilt inference engines) and only runs with the
+harness's --skip-validation flag. Purpose: measure the score a
+state-of-the-art engine would earn on this benchmark, as a reference
+ceiling for the from-scratch engine.
+"""
+
+from __future__ import annotations
+
+
+class StudentEngine:
+    def __init__(
+        self,
+        model_path: str,
+        device: str = "cuda",
+        dtype: str = "float16",
+        attn_implementation: str = "sdpa",
+        local_files_only: bool = False,
+        seed: int = 0,
+    ):
+        from vllm import LLM, SamplingParams
+
+        self._SamplingParams = SamplingParams
+        self.llm = LLM(
+            model=model_path,
+            dtype=dtype,
+            seed=seed,
+            gpu_memory_utilization=0.85,
+            enable_prefix_caching=True,
+            enforce_eager=False,
+        )
+        self.tokenizer = self.llm.get_tokenizer()
+
+    def _chat(self, text: str) -> str:
+        return self.tokenizer.apply_chat_template(
+            [{"role": "user", "content": str(text)}], tokenize=False, add_generation_prompt=True
+        )
+
+    def generate(
+        self,
+        prompts: list[str],
+        max_new_tokens: int,
+        batch_size: int = 1,
+        suite_name: str | None = None,
+    ) -> list[str]:
+        sp = self._SamplingParams(temperature=0.0, max_tokens=max_new_tokens, ignore_eos=True)
+        outs = self.llm.generate([self._chat(p) for p in prompts], sp, use_tqdm=False)
+        return [o.outputs[0].text for o in outs]
+
+    def serve_requests(self, requests: list[dict], batch_size: int | None = None) -> list[dict]:
+        prompts = [self._chat(r["prompt"]) for r in requests]
+        params = [
+            self._SamplingParams(
+                temperature=0.0,
+                max_tokens=max(int(r.get("max_new_tokens") or 128), 1),
+                ignore_eos=bool(r.get("ignore_eos", True)),
+            )
+            for r in requests
+        ]
+        outs = self.llm.generate(prompts, params, use_tqdm=False)
+        return [
+            {"request_id": str(r.get("request_id", i)), "generated_text": o.outputs[0].text}
+            for i, (r, o) in enumerate(zip(requests, outs))
+        ]
