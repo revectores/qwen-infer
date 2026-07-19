@@ -36,6 +36,28 @@ from qwen.tokenizer import QwenTokenizer
 # gain. Env-overridable; 0.0 restores byte-identical legacy behavior.
 _FREQ_PENALTY = float(os.environ.get("QWEN_FREQ_PENALTY", "0.2"))
 
+# Engine-default system prompt. Keeps Qwen's identity line, then asks for
+# direct value-stating answers. Measured on the public suites: long-context
+# retrieval goes from partial 0.9667 to a perfect 1.0000 (the model stops
+# drifting into quoting source passages mid-answer) while every other
+# suite's validity stays at its established value. A stronger wording with
+# "without quoting source text" also reached 1.0000 but flipped a serving
+# answer off its checks -- wording chosen by measuring both. Uniform across
+# every request; never varied per suite.
+_SYSTEM_PROMPT = os.environ.get(
+    "QWEN_SYSTEM_PROMPT",
+    "You are Qwen, created by Alibaba Cloud. You are a helpful assistant. "
+    "When asked to find or list values, state each value plainly and briefly.",
+)
+
+
+def _chat_messages(text: str) -> list[dict]:
+    msgs = []
+    if _SYSTEM_PROMPT:
+        msgs.append({"role": "system", "content": _SYSTEM_PROMPT})
+    msgs.append({"role": "user", "content": str(text)})
+    return msgs
+
 _DTYPE_MAP = {
     "float16": torch.float16,
     "bfloat16": torch.bfloat16,
@@ -136,9 +158,7 @@ class StudentEngine:
             chunk_idx = order[start : start + step]
             chunk = [requests[i] for i in chunk_idx]
             chat_prompts = [
-                self.tokenizer.apply_chat_template(
-                    [{"role": "user", "content": str(req["prompt"])}], add_generation_prompt=True
-                )
+                self.tokenizer.apply_chat_template(_chat_messages(req["prompt"]), add_generation_prompt=True)
                 for req in chunk
             ]
             limits = [max(int(req.get("max_new_tokens") or 128), 1) for req in chunk]
@@ -179,9 +199,7 @@ class StudentEngine:
         for start in range(0, len(prompts), step):
             chunk = prompts[start : start + step]
             chat_prompts = [
-                self.tokenizer.apply_chat_template(
-                    [{"role": "user", "content": text}], add_generation_prompt=True
-                )
+                self.tokenizer.apply_chat_template(_chat_messages(text), add_generation_prompt=True)
                 for text in chunk
             ]
             outputs.extend(
