@@ -115,9 +115,38 @@ def generate(
             radix_cache.reserve_with_eviction(table.blocks_needed(suffix_len))
         table.reserve(pool, suffix_len)
 
-        input_ids = torch.tensor([ids[prefix_len:]], dtype=torch.long, device=device)
-        positions = torch.arange(prefix_len, len(ids), device=device).unsqueeze(0)
-        logits = model(input_ids, positions, "prefill", pool, [table], last_only=True, prefix_len=prefix_len)
+        # Chunked prefill: process the suffix as a sequence of fixed-size,
+        # block-aligned chunks instead of one forward call over the whole
+        # thing. Each chunk is just another "prefill against a growing
+        # cached prefix" call -- exactly the mechanism RadixAttention's own
+        # prefix_len>0 branch already implements for continuing off a
+        # previously-cached prefix, reused here unchanged: chunk k's prefix
+        # is "the original cached prefix plus every earlier chunk of this
+        # same prompt", gathered via the same _gather_prefix_kv/staircase-
+        # mask path. Bounds each single forward call's compute/memory to
+        # ~chunked_prefill_tokens worth of new attention regardless of
+        # overall prompt length -- the piece of continuous-batching-style
+        # chunked prefill (Sarathi/vLLM) that's meaningful within this
+        # engine's per-request-sequential generate() loop. What's NOT
+        # implemented: interleaving a chunk of THIS prompt's prefill with
+        # another sequence's decode step in the same batched call (the
+        # other half of that design, which needs true continuous batching
+        # across requests -- out of scope here, see commit message).
+        #
+        # chunk_tokens is rounded down to a whole number of blocks (at
+        # least one) so every chunk boundary except the prompt's own final
+        # one is block-aligned -- required for the next chunk's
+        # _write_prefill(start_block=...) to land correctly; the true last
+        # chunk may still end mid-block, exactly like the original
+        # single-shot call's own last-block handling.
+        chunk_tokens = max(pool.block_size, (model.config.chunked_prefill_tokens // pool.block_size) * pool.block_size)
+        cursor = prefix_len
+        while cursor < len(ids):
+            this_len = min(chunk_tokens, len(ids) - cursor)
+            input_ids = torch.tensor([ids[cursor : cursor + this_len]], dtype=torch.long, device=device)
+            positions = torch.arange(cursor, cursor + this_len, device=device).unsqueeze(0)
+            logits = model(input_ids, positions, "prefill", pool, [table], last_only=True, prefix_len=cursor)
+            cursor += this_len
         table.length = len(ids)
 
         if radix_cache is not None:
