@@ -88,7 +88,11 @@ def generate(
     tables: list[BlockTable] = [BlockTable(pool.block_size) for _ in prompt_ids]
     matched_nodes_per_seq: list[list] = [[] for _ in prompt_ids]
     tree_owned_blocks_per_seq: list[int] = [0] * len(prompt_ids)
-    generated_tokens: list[list[int]] = [[] for _ in prompt_ids]
+    # Kept as GPU tensors for the entire loop -- no .item()/.tolist() per
+    # step, which would otherwise force a host-device sync after every
+    # single generated token and serialize the CUDA stream behind it.
+    # Converted to Python ints only once, in bulk, after the loop ends.
+    generated_token_tensors: list[list[torch.Tensor]] = [[] for _ in prompt_ids]
     next_tokens: list[torch.Tensor] = [None] * len(prompt_ids)  # type: ignore[list-item]
 
     # Prefill: one sequence at a time, no padding, true length RoPE positions.
@@ -133,15 +137,19 @@ def generate(
 
         next_token = _sample_next_token(logits[:, -1, :], params)
         next_tokens[i] = next_token
-        generated_tokens[i].append(int(next_token.item()))
+        generated_token_tensors[i].append(next_token)
 
     # Decode: batch every still-active sequence together each step.
     eos_ids = set(tokenizer.eos_token_ids)
     active = list(range(len(prompt_ids)))
+    # Only populated (and only ever read) on the ignore_eos=False path -- the
+    # ignore_eos=True path (what the benchmark harness actually uses) never
+    # touches this, so it never pays a host sync inside the loop at all.
+    last_token_cpu: list[int] = [] if params.ignore_eos else [int(t) for t in torch.cat(next_tokens).tolist()]
 
     for _ in range(params.max_new_tokens - 1):
         if not params.ignore_eos:
-            active = [i for i in active if generated_tokens[i][-1] not in eos_ids]
+            active = [i for i in active if last_token_cpu[i] not in eos_ids]
         if not active:
             break
 
@@ -160,7 +168,14 @@ def generate(
         sampled = _sample_next_token(logits[:, -1, :], params)
         for j, i in enumerate(active):
             next_tokens[i] = sampled[j : j + 1]
-            generated_tokens[i].append(int(sampled[j].item()))
+            generated_token_tensors[i].append(sampled[j : j + 1])
+
+        if not params.ignore_eos:
+            sampled_list = sampled.tolist()  # one sync for the whole step, not one per sequence
+            for j, i in enumerate(active):
+                last_token_cpu[i] = sampled_list[j]
+
+    generated_tokens = [torch.cat(tensors).tolist() for tensors in generated_token_tensors]
 
     outputs = []
     for i, toks in enumerate(generated_tokens):
