@@ -240,7 +240,6 @@ def generate(
         entry = None
         if (
             (params.greedy or params.temperature == 0.0)
-            and params.frequency_penalty == 0.0
             and input_buf.is_cuda
             and radix_cache is not None
             and os.environ.get("QWEN_DISABLE_CUDA_GRAPH", "0") != "1"
@@ -252,7 +251,7 @@ def generate(
                     and block_tables_tensor.shape[1] <= graphs.table_width
                     and max_pos_final <= graphs.max_position
                 ):
-                    entry = graphs.get(len(tables))
+                    entry = graphs.get(len(tables), penalty=params.frequency_penalty)
             except Exception:
                 entry = None  # capture unsupported here -> plain fast loop
 
@@ -263,6 +262,11 @@ def generate(
             entry["tokens"].copy_(input_buf[:, 0])
             entry["lengths"].copy_(positions_buf[:, 0])
             entry["bt"][:, : block_tables_tensor.shape[1]].copy_(block_tables_tensor)
+            if entry["freq_mask"] is not None:
+                entry["freq_mask"].zero_()
+                entry["freq_mask"].scatter_add_(
+                    1, input_buf, torch.full_like(input_buf, params.frequency_penalty, dtype=entry["freq_mask"].dtype)
+                )
             for s in range(steps):
                 entry["graph"].replay()
                 out_buf[:, s] = entry["tokens"]

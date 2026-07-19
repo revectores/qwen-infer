@@ -52,7 +52,7 @@ class DecodeGraphSet:
         # reallocated afterwards.
         model.model.rotary_emb._ensure_cache(max_position, device, next(model.parameters()).dtype)
 
-    def _step(self, tokens: torch.Tensor, lengths: torch.Tensor, bt: torch.Tensor) -> None:
+    def _step(self, tokens: torch.Tensor, lengths: torch.Tensor, bt: torch.Tensor, freq_mask: "torch.Tensor" = None, penalty: float = 0.0) -> None:
         bs = self.pool.block_size
         block_idx = torch.div(lengths, bs, rounding_mode="floor")
         slots = bt.gather(1, block_idx.unsqueeze(1)).squeeze(1) * bs + lengths % bs
@@ -66,7 +66,18 @@ class DecodeGraphSet:
             decode_ctx=(bt, lengths + 1, slots),
             max_position=self.max_position,
         )
-        tokens.copy_(logits[:, -1, :].argmax(dim=-1))
+        step_logits = logits[:, -1, :]
+        if freq_mask is not None:
+            # Deterministic anti-repetition: subtract the accumulated
+            # per-token penalty, then record the sampled token. Both ops are
+            # ordinary tensor kernels, so the whole thing stays inside the
+            # captured graph.
+            step_logits = step_logits - freq_mask
+        tokens.copy_(step_logits.argmax(dim=-1))
+        if freq_mask is not None:
+            freq_mask.scatter_add_(
+                1, tokens.unsqueeze(1), torch.full((tokens.shape[0], 1), penalty, dtype=freq_mask.dtype, device=freq_mask.device)
+            )
         lengths += 1
 
     def _suffix_step(self, entry: dict) -> None:
@@ -159,29 +170,35 @@ class DecodeGraphSet:
         entry["graph"].replay()
         return entry["out_token"]
 
-    def get(self, batch: int) -> dict:
-        entry = self.entries.get(batch)
+    def get(self, batch: int, penalty: float = 0.0) -> dict:
+        key = (batch, round(float(penalty), 4))
+        entry = self.entries.get(key)
         if entry is not None:
             return entry
 
+        vocab = self.model.config.vocab_size
+        dtype = next(self.model.parameters()).dtype
         tokens = torch.zeros(batch, dtype=torch.long, device=self.device)
         lengths = torch.zeros(batch, dtype=torch.long, device=self.device)
         bt = torch.full((batch, self.table_width), self.scratch_block, dtype=torch.long, device=self.device)
+        freq_mask = torch.zeros(batch, vocab, dtype=dtype, device=self.device) if penalty > 0.0 else None
 
         side = torch.cuda.Stream()
         side.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(side):
             for _ in range(2):
-                self._step(tokens, lengths.clone(), bt)
+                self._step(tokens, lengths.clone(), bt, freq_mask, penalty)
         torch.cuda.current_stream().wait_stream(side)
 
         graph = torch.cuda.CUDAGraph()
         lengths.zero_()
+        if freq_mask is not None:
+            freq_mask.zero_()
         with torch.cuda.graph(graph, pool=self.mempool):
-            self._step(tokens, lengths, bt)
+            self._step(tokens, lengths, bt, freq_mask, penalty)
 
-        entry = {"graph": graph, "tokens": tokens, "lengths": lengths, "bt": bt}
-        self.entries[batch] = entry
+        entry = {"graph": graph, "tokens": tokens, "lengths": lengths, "bt": bt, "freq_mask": freq_mask}
+        self.entries[key] = entry
         return entry
 
 

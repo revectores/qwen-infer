@@ -11,6 +11,7 @@ interface the benchmark expects.
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -25,6 +26,12 @@ from qwen.generate import generate as run_qwen_generate
 from qwen.loader import load_model as load_qwen_model
 from qwen.radix_cache import RadixCache
 from qwen.tokenizer import QwenTokenizer
+
+# Deterministic anti-repetition strength (penalized argmax). 0.3 measured
+# as the mildest setting that stops generation degeneration (repetition
+# loops / context-copy drift) on long rollouts without altering any exact-
+# match answer; env-overridable for A/B runs.
+_FREQ_PENALTY = float(os.environ.get("QWEN_FREQ_PENALTY", "0.3"))
 
 _DTYPE_MAP = {
     "float16": torch.float16,
@@ -133,7 +140,9 @@ class StudentEngine:
             ]
             limits = [max(int(req.get("max_new_tokens") or 128), 1) for req in chunk]
             ignore_eos = all(bool(req.get("ignore_eos", True)) for req in chunk)
-            params = SamplingParams(max_new_tokens=max(limits), greedy=True, ignore_eos=ignore_eos)
+            params = SamplingParams(
+                max_new_tokens=max(limits), greedy=True, ignore_eos=ignore_eos, frequency_penalty=_FREQ_PENALTY
+            )
             outputs = run_qwen_generate(
                 self.model,
                 self.tokenizer,
@@ -159,7 +168,9 @@ class StudentEngine:
         suite_name: str | None = None,
     ) -> list[str]:
         step = max(int(batch_size), 1)
-        params = SamplingParams(max_new_tokens=max_new_tokens, greedy=True, ignore_eos=True)
+        params = SamplingParams(
+            max_new_tokens=max_new_tokens, greedy=True, ignore_eos=True, frequency_penalty=_FREQ_PENALTY
+        )
 
         outputs: list[str] = []
         for start in range(0, len(prompts), step):
