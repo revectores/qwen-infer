@@ -1,3 +1,4 @@
+import os
 from dataclasses import dataclass
 
 import torch
@@ -5,6 +6,75 @@ import torch
 from .block_manager import BlockTable
 from .model import QwenForCausalLM
 from .radix_cache import RadixCache
+
+# Below this many decode steps a CUDA-graph capture (warmup + record, a few
+# step-times of one-off cost) cannot pay for itself, so the plain fast loop
+# is used instead.
+_GRAPH_MIN_STEPS = 48
+
+
+def _capture_decode_step(model, pool, tables, block_tables_tensor, lengths_buf, positions_buf, input_buf, slot_buf):
+    """Capture one whole decode step (forward + greedy sample + buffer
+    advance) into a CUDA graph operating on the given static buffers.
+
+    Warmup iterations must really execute, so their KV writes are redirected
+    into a scratch block (real cache blocks are never touched) and the
+    mutated step buffers are snapshotted and restored before capture.
+    Returns (graph, sampled_buf); replaying the graph consumes input_buf /
+    positions_buf / lengths_buf / slot_buf and leaves the step's sampled
+    tokens in sampled_buf.
+    """
+    device = input_buf.device
+    batch = input_buf.shape[0]
+
+    input_snap = input_buf.clone()
+    pos_snap = positions_buf.clone()
+    len_snap = lengths_buf.clone()
+
+    scratch_block = pool.allocate(1)[0]
+    scratch_slots = (
+        scratch_block * pool.block_size
+        + torch.arange(batch, device=device, dtype=torch.long) % pool.block_size
+    )
+    slot_buf.copy_(scratch_slots)
+
+    sampled_buf = torch.empty(batch, dtype=torch.long, device=device)
+
+    def one_step():
+        logits = model(
+            input_buf,
+            positions_buf,
+            "decode",
+            pool,
+            tables,
+            last_only=True,
+            decode_ctx=(block_tables_tensor, lengths_buf, slot_buf),
+        )
+        sampled_buf.copy_(logits[:, -1, :].argmax(dim=-1))
+        input_buf.copy_(sampled_buf.unsqueeze(1))
+        # .add_ rather than +=: augmented assignment would rebind these
+        # closure names as locals and break (they must stay the caller's
+        # static buffers for graph replay to see the updates).
+        lengths_buf.add_(1)
+        positions_buf.add_(1)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        for _ in range(3):
+            one_step()
+    torch.cuda.current_stream().wait_stream(stream)
+
+    input_buf.copy_(input_snap)
+    positions_buf.copy_(pos_snap)
+    lengths_buf.copy_(len_snap)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        one_step()
+
+    pool.free([scratch_block])
+    return graph, sampled_buf
 
 
 @dataclass
@@ -190,21 +260,42 @@ def generate(
         input_buf = torch.cat(next_tokens).unsqueeze(1)  # (batch, 1)
         out_buf = torch.empty(len(tables), steps, dtype=torch.long, device=device)
 
-        for s in range(steps):
-            logits = model(
-                input_buf,
-                positions_buf,
-                "decode",
-                pool,
-                tables,
-                last_only=True,
-                decode_ctx=(block_tables_tensor, lengths_buf, all_slots[s]),
-            )
-            sampled = _sample_next_token(logits[:, -1, :], params)
-            out_buf[:, s] = sampled
-            input_buf.copy_(sampled.unsqueeze(1))
-            lengths_buf += 1
-            positions_buf += 1
+        graph = None
+        if (
+            steps >= _GRAPH_MIN_STEPS
+            and (params.greedy or params.temperature == 0.0)
+            and input_buf.is_cuda
+            and os.environ.get("QWEN_DISABLE_CUDA_GRAPH", "0") != "1"
+        ):
+            slot_buf = torch.empty_like(all_slots[0])
+            try:
+                graph, sampled_buf = _capture_decode_step(
+                    model, pool, tables, block_tables_tensor, lengths_buf, positions_buf, input_buf, slot_buf
+                )
+            except Exception:
+                graph = None  # capture unsupported here -> plain fast loop
+
+        if graph is not None:
+            for s in range(steps):
+                slot_buf.copy_(all_slots[s])
+                graph.replay()
+                out_buf[:, s] = sampled_buf
+        else:
+            for s in range(steps):
+                logits = model(
+                    input_buf,
+                    positions_buf,
+                    "decode",
+                    pool,
+                    tables,
+                    last_only=True,
+                    decode_ctx=(block_tables_tensor, lengths_buf, all_slots[s]),
+                )
+                sampled = _sample_next_token(logits[:, -1, :], params)
+                out_buf[:, s] = sampled
+                input_buf.copy_(sampled.unsqueeze(1))
+                lengths_buf += 1
+                positions_buf += 1
 
         for table in tables:
             table.length += steps
