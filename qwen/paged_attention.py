@@ -109,6 +109,7 @@ if _TRITON_AVAILABLE:
         BLOCK_SIZE: tl.constexpr,
         HEAD_DIM: tl.constexpr,
         MAX_BLOCKS: tl.constexpr,
+        SCORE_BLOCKS: tl.constexpr,
     ):
         batch_idx = tl.program_id(0)
         head_idx = tl.program_id(1)
@@ -134,8 +135,12 @@ if _TRITON_AVAILABLE:
         # final l_i at the end (once the true softmax denominator is known)
         # gives each block's exact fraction of this query's total attention
         # mass, matching what a one-shot (non-online) softmax would give.
-        block_range = tl.arange(0, MAX_BLOCKS)
-        block_raw_scores = tl.zeros([MAX_BLOCKS], dtype=tl.float32)
+        # SCORE_BLOCKS is MAX_BLOCKS rounded up to a power of 2 (tl.arange
+        # requires that); the loop itself still only ever runs MAX_BLOCKS
+        # (real) iterations, so the extra padding lanes are simply never
+        # written or read.
+        block_range = tl.arange(0, SCORE_BLOCKS)
+        block_raw_scores = tl.zeros([SCORE_BLOCKS], dtype=tl.float32)
 
         for b in range(0, MAX_BLOCKS):
             valid_block = b < num_blocks
@@ -230,6 +235,7 @@ if _TRITON_AVAILABLE:
             BLOCK_SIZE=block_size,
             HEAD_DIM=head_dim,
             MAX_BLOCKS=max_blocks,
+            SCORE_BLOCKS=triton.next_power_of_2(max_blocks),
         )
         return out
 
