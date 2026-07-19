@@ -53,13 +53,23 @@ def apply_rotary_pos_emb(q, k, cos, sin):
 
 
 class Attention(nn.Module):
-    """Attention with a real paged KV cache.
+    """Attention with a real paged KV cache, plus Longformer/BigBird-style
+    local+strided block sparsity: every query attends to (a) the last
+    `local_blocks` blocks (recency) and (b) every `stride`-th block further
+    back, by absolute block index (cheap long-range reach without full
+    density -- and since block 0 always satisfies `0 % stride == 0`, the
+    very first block is always included too, a side effect equivalent to a
+    single-block "global" token, similar in spirit to BigBird's fixed
+    global tokens).
 
     Prefill (mode="prefill"): a single fresh sequence (batch=1) is processed
-    with ordinary causal SDPA over its own just-computed K/V, which are then
-    written into the sequence's newly-allocated blocks in one vectorized
-    scatter (plus one small write for a partial trailing block) -- not a
-    Python loop per block.
+    with causal SDPA over its own just-computed K/V, using an explicit
+    local+strided mask so cached-prefix reuse (RadixAttention) composes
+    correctly. Only the selected (local + strided) blocks of any cached
+    prefix are actually gathered (real memory/compute reduction on long
+    cached prefixes); a fresh, uncached long prompt's own suffix is still
+    one dense masked SDPA call (see commit message for why -- same
+    reasoning as the sliding-window-attention/streaming-llm branches).
 
     Decode (mode="decode"): one new token per active sequence in the batch.
     The new K/V are written into each sequence's current block, then
@@ -67,6 +77,10 @@ class Attention(nn.Module):
     sequence's blocks directly from the shared pool via its block table --
     blocks are not gathered into one contiguous per-sequence tensor first
     (on CUDA; the non-CUDA fallback does gather, since SDPA requires it).
+    The block table handed to the kernel is pre-filtered to only the
+    local+strided blocks (see QwenModel.forward) -- a non-contiguous block
+    list, which the existing kernel already supports. No kernel changes
+    needed.
     """
 
     def __init__(self, config: QwenConfig, layer_idx: int):
@@ -77,6 +91,8 @@ class Attention(nn.Module):
         self.head_dim = config.head_dim
         self.n_rep = self.n_heads // self.n_kv_heads
         self.sm_scale = self.head_dim**-0.5
+        self.local_blocks_cfg = max(1, config.strided_local_blocks)
+        self.stride = max(1, config.strided_stride)
 
         self.q_proj = nn.Linear(config.hidden_size, self.n_heads * self.head_dim, bias=True)
         self.k_proj = nn.Linear(config.hidden_size, self.n_kv_heads * self.head_dim, bias=True)
@@ -107,26 +123,70 @@ class Attention(nn.Module):
                 v[n_full * block_size :],
             )
 
-    def _gather_prefix_kv(self, pool: BlockPool, table: BlockTable, prefix_len: int) -> tuple[torch.Tensor, torch.Tensor]:
-        num_blocks = prefix_len // pool.block_size
-        ids = torch.tensor(table.block_ids[:num_blocks], dtype=torch.long, device=pool.k_pool[self.layer_idx].device)
-        k = pool.k_pool[self.layer_idx][ids].reshape(prefix_len, -1, self.head_dim)  # (prefix_len, n_kv_heads, head_dim)
-        v = pool.v_pool[self.layer_idx][ids].reshape(prefix_len, -1, self.head_dim)
-        return k, v
+    def _local_strided_block_idx(self, total_blocks: int) -> list[int]:
+        """Block indices kept: last `local_blocks_cfg` blocks (recency) union
+        every `stride`-th block by absolute index (long-range reach). Always
+        includes block 0 (0 % stride == 0)."""
+        local_kept = min(total_blocks, self.local_blocks_cfg)
+        local_start = total_blocks - local_kept
+        strided = range(0, total_blocks, self.stride)
+        return sorted(set(strided) | set(range(local_start, total_blocks)))
 
-    @staticmethod
-    def _staircase_mask(prefix_len: int, suffix_len: int, dtype, device) -> torch.Tensor:
-        """Additive bias so suffix query i (the (prefix_len+i)-th token
-        overall) attends to keys [0, prefix_len+i] inclusive -- ordinary
-        causal masking, just offset by an already-cached prefix. PyTorch's
-        is_causal=True does NOT do this for rectangular (L != S) inputs (it
-        top-left-aligns instead, verified empirically), so it's built
-        explicitly here rather than relying on that flag."""
-        total = prefix_len + suffix_len
+    def _gather_strided_prefix_kv(
+        self, pool: BlockPool, table: BlockTable, prefix_len: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Gathers only the local+strided blocks of the cached prefix. A
+        cached prefix is always a whole number of blocks (prefix_len is
+        block-aligned, guaranteed by generate.py), so every gathered block
+        here is fully valid -- no partial-block trimming needed (unlike the
+        decode side's live tail block).
+
+        Returns (k, v, col_abs): col_abs is the absolute token position of
+        every gathered key, needed by the caller to build a position-aware
+        mask since the gathered set is non-contiguous in general.
+        """
+        block_size = pool.block_size
+        total_blocks = prefix_len // block_size
+        kept_idx = self._local_strided_block_idx(total_blocks)
+        ids = [table.block_ids[i] for i in kept_idx]
+        n = len(ids)
+        device = pool.k_pool[self.layer_idx].device
+        ids_t = torch.tensor(ids, dtype=torch.long, device=device)
+        k = pool.k_pool[self.layer_idx][ids_t].reshape(n * block_size, -1, self.head_dim)
+        v = pool.v_pool[self.layer_idx][ids_t].reshape(n * block_size, -1, self.head_dim)
+        col_abs = torch.cat(
+            [torch.arange(i * block_size, (i + 1) * block_size, device=device) for i in kept_idx]
+        )
+        return k, v, col_abs
+
+    def _strided_mask(
+        self,
+        col_abs: torch.Tensor,
+        suffix_len: int,
+        prefix_len_abs: int,
+        block_size: int,
+        dtype,
+        device,
+    ) -> torch.Tensor:
+        """Additive bias: suffix query i (absolute position prefix_len_abs+i)
+        may attend to key at absolute position col iff col <= prefix_len_abs+i
+        (ordinary causal -- PyTorch's is_causal=True does NOT do this for
+        rectangular (L != S) inputs, verified empirically) AND (col's block
+        is a strided/global block (block_index % stride == 0, position-
+        independent -- always allowed for any causally-valid query) OR col
+        is within `local_blocks_cfg` blocks of the query's own position).
+        col_abs gives the absolute position of every key column, letting the
+        caller pass a non-contiguous gathered set (local blocks ++ strided
+        blocks ++ suffix)."""
         row = torch.arange(suffix_len, device=device).unsqueeze(1)
-        col = torch.arange(total, device=device).unsqueeze(0)
-        allowed = col <= (prefix_len + row)
-        mask = torch.zeros(suffix_len, total, dtype=dtype, device=device)
+        row_abs = prefix_len_abs + row
+        col = col_abs.unsqueeze(0)
+        causal = col <= row_abs
+        local_tokens = self.local_blocks_cfg * block_size
+        in_local = col > (row_abs - local_tokens)
+        is_strided = (col // block_size) % self.stride == 0
+        allowed = causal & (in_local | is_strided)
+        mask = torch.zeros(suffix_len, col_abs.shape[0], dtype=dtype, device=device)
         mask.masked_fill_(~allowed, float("-inf"))
         return mask
 
@@ -152,18 +212,23 @@ class Attention(nn.Module):
             if prefix_len > 0:
                 start_block = prefix_len // pool.block_size
                 self._write_prefill(pool, table, k_suffix, v_suffix, start_block=start_block)
-                k_prefix, v_prefix = self._gather_prefix_kv(pool, table, prefix_len)
+                k_prefix, v_prefix, col_abs_prefix = self._gather_strided_prefix_kv(pool, table, prefix_len)
                 k_total = torch.cat([k_prefix, k_suffix], dim=0).transpose(0, 1).unsqueeze(0)
                 v_total = torch.cat([v_prefix, v_suffix], dim=0).transpose(0, 1).unsqueeze(0)
                 k_attn = k_total.repeat_interleave(self.n_rep, dim=1)
                 v_attn = v_total.repeat_interleave(self.n_rep, dim=1)
-                mask = self._staircase_mask(prefix_len, seq_len, q.dtype, q.device)
+                col_abs = torch.cat(
+                    [col_abs_prefix, torch.arange(prefix_len, prefix_len + seq_len, device=q.device)]
+                )
+                mask = self._strided_mask(col_abs, seq_len, prefix_len, pool.block_size, q.dtype, q.device)
                 out = F.scaled_dot_product_attention(q, k_attn, v_attn, attn_mask=mask)
             else:
                 self._write_prefill(pool, table, k_suffix, v_suffix)
                 k_attn = k.repeat_interleave(self.n_rep, dim=1)
                 v_attn = v.repeat_interleave(self.n_rep, dim=1)
-                out = F.scaled_dot_product_attention(q, k_attn, v_attn, is_causal=True)
+                col_abs = torch.arange(seq_len, device=q.device)
+                mask = self._strided_mask(col_abs, seq_len, 0, pool.block_size, q.dtype, q.device)
+                out = F.scaled_dot_product_attention(q, k_attn, v_attn, attn_mask=mask)
             out = out.transpose(1, 2).contiguous().view(bsz, seq_len, -1)
         else:
             self._write_decode(pool, block_tables, k, v)
@@ -222,13 +287,39 @@ class QwenModel(nn.Module):
 
         decode_ctx = None
         if mode == "decode":
-            max_blocks = max(len(t.block_ids) for t in block_tables)
+            # Local+strided sparsity: keep only the last local_blocks blocks
+            # plus every stride-th block by absolute index, and hand this
+            # non-contiguous block list to the (unmodified) paged decode
+            # kernel -- same mechanism as sliding-window-attention /
+            # streaming-llm's decode-side filtering. The kernel only
+            # special-cases the LAST iterated block for partial-token
+            # masking, so the synthesized seq_len must make that land on the
+            # true last block, which is guaranteed here since local_blocks
+            # is clamped to >= 1 (the true last block is always "local").
+            block_size = pool.block_size
+            local_blocks_cfg = max(1, self.config.strided_local_blocks)
+            stride = max(1, self.config.strided_stride)
+            kept_ids_per_seq: list[list[int]] = []
+            synth_lengths: list[int] = []
+            for t in block_tables:
+                total_blocks = len(t.block_ids)
+                true_length = t.length + 1
+                last_block_fill = true_length - (total_blocks - 1) * block_size
+
+                local_kept = min(total_blocks, local_blocks_cfg)
+                local_start = total_blocks - local_kept
+                kept_idx = sorted(set(range(0, total_blocks, stride)) | set(range(local_start, total_blocks)))
+                kept_ids = [t.block_ids[i] for i in kept_idx]
+                kept_ids_per_seq.append(kept_ids)
+                n_kept = len(kept_ids)
+                synth_lengths.append((n_kept - 1) * block_size + last_block_fill)
+            max_blocks = max(len(ids) for ids in kept_ids_per_seq)
             block_tables_tensor = torch.tensor(
-                [t.block_ids + [0] * (max_blocks - len(t.block_ids)) for t in block_tables],
+                [ids + [0] * (max_blocks - len(ids)) for ids in kept_ids_per_seq],
                 dtype=torch.long,
                 device=x.device,
             )
-            lengths_tensor = torch.tensor([t.length + 1 for t in block_tables], dtype=torch.long, device=x.device)
+            lengths_tensor = torch.tensor(synth_lengths, dtype=torch.long, device=x.device)
             decode_ctx = (block_tables_tensor, lengths_tensor)
 
         for layer in self.layers:

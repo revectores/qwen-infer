@@ -1,4 +1,5 @@
 import json
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -16,6 +17,8 @@ class QwenConfig:
     rms_norm_eps: float
     tie_word_embeddings: bool
     torch_dtype: str = "bfloat16"
+    strided_local_blocks: int = 2
+    strided_stride: int = 8
 
     @property
     def head_dim(self) -> int:
@@ -37,4 +40,6 @@ class QwenConfig:
             rms_norm_eps=raw.get("rms_norm_eps", 1e-6),
             tie_word_embeddings=raw.get("tie_word_embeddings", False),
             torch_dtype=raw.get("torch_dtype", "bfloat16"),
+            strided_local_blocks=int(os.environ.get("QWEN_STRIDED_LOCAL_BLOCKS", 2)),
+            strided_stride=int(os.environ.get("QWEN_STRIDED_STRIDE", 8)),
         )
