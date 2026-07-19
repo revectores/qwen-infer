@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 import torch
@@ -39,5 +40,13 @@ def load_model(model_dir: str | Path, device: str = "cpu", dtype: torch.dtype = 
 
     model = model.to(device=device, dtype=dtype)
     model.eval()
-    model.fuse_inference()
+    # Fused QKV/gate-up GEMMs are OFF by default: attribution runs showed
+    # the fused GEMM's different CUDA reduction order flips occasional
+    # greedy tokens over long rollouts (decode_cache_stress valid rate
+    # 0.917 -> 0.667 fused, long bucket 0.833 -> 0.333) while buying only
+    # ~1ms of first-token latency (24.0ms vs 25.0ms measured on the TTFT
+    # suite) -- the other prefill optimizations carry that win. Opt in
+    # with QWEN_ENABLE_FUSION=1 where output stability doesn't matter.
+    if os.environ.get("QWEN_ENABLE_FUSION", "0") == "1":
+        model.fuse_inference()
     return model
