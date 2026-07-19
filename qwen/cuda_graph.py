@@ -193,5 +193,15 @@ def get_decode_graphs(model, pool: BlockPool, device) -> DecodeGraphSet | None:
     graphs = getattr(pool, "_decode_graphs", None)
     if graphs is None:
         graphs = DecodeGraphSet(model, pool, device)
+        # Capture the warm-suffix prefill graph NOW, i.e. during the first
+        # generate call on this pool (an engine's warmup call), rather than
+        # lazily on the first warm prefill -- lazy capture lands mid-way
+        # through the first measured repeat of the first warm request and
+        # pollutes its latency (observed: one 31.5ms TTFT row among 7-10ms
+        # rows, purely from capture cost).
+        try:
+            graphs.get_suffix()
+        except Exception:
+            pass
         pool._decode_graphs = graphs
     return graphs
