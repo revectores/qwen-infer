@@ -39,4 +39,5 @@ def load_model(model_dir: str | Path, device: str = "cpu", dtype: torch.dtype = 
 
     model = model.to(device=device, dtype=dtype)
     model.eval()
+    model.fuse_inference()
     return model

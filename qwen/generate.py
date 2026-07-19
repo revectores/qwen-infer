@@ -13,7 +13,7 @@ from .radix_cache import RadixCache
 _GRAPH_MIN_STEPS = 48
 
 
-def _capture_decode_step(model, pool, tables, block_tables_tensor, lengths_buf, positions_buf, input_buf, slot_buf):
+def _capture_decode_step(model, pool, tables, block_tables_tensor, lengths_buf, positions_buf, input_buf, slot_buf, max_position):
     """Capture one whole decode step (forward + greedy sample + buffer
     advance) into a CUDA graph operating on the given static buffers.
 
@@ -49,6 +49,7 @@ def _capture_decode_step(model, pool, tables, block_tables_tensor, lengths_buf, 
             tables,
             last_only=True,
             decode_ctx=(block_tables_tensor, lengths_buf, slot_buf),
+            max_position=max_position,
         )
         sampled_buf.copy_(logits[:, -1, :].argmax(dim=-1))
         input_buf.copy_(sampled_buf.unsqueeze(1))
@@ -198,7 +199,7 @@ def generate(
 
         input_ids = torch.tensor([ids[prefix_len:]], dtype=torch.long, device=device)
         positions = torch.arange(prefix_len, len(ids), device=device).unsqueeze(0)
-        logits = model(input_ids, positions, "prefill", pool, [table], last_only=True, prefix_len=prefix_len)
+        logits = model(input_ids, positions, "prefill", pool, [table], last_only=True, prefix_len=prefix_len, max_position=len(ids))
         table.length = len(ids)
 
         if radix_cache is not None:
@@ -260,6 +261,12 @@ def generate(
         input_buf = torch.cat(next_tokens).unsqueeze(1)  # (batch, 1)
         out_buf = torch.empty(len(tables), steps, dtype=torch.long, device=device)
 
+        # RoPE positions reach max length + steps; grow the cos/sin table to
+        # its final size now so no allocation happens inside the loop (or,
+        # worse, inside CUDA-graph capture, where it would abort the capture).
+        max_pos_final = max(t.length for t in tables) + steps + 1
+        model.model.rotary_emb._ensure_cache(max_pos_final, device, next(model.parameters()).dtype)
+
         graph = None
         if (
             steps >= _GRAPH_MIN_STEPS
@@ -270,7 +277,7 @@ def generate(
             slot_buf = torch.empty_like(all_slots[0])
             try:
                 graph, sampled_buf = _capture_decode_step(
-                    model, pool, tables, block_tables_tensor, lengths_buf, positions_buf, input_buf, slot_buf
+                    model, pool, tables, block_tables_tensor, lengths_buf, positions_buf, input_buf, slot_buf, max_pos_final
                 )
             except Exception:
                 graph = None  # capture unsupported here -> plain fast loop
@@ -290,6 +297,7 @@ def generate(
                     tables,
                     last_only=True,
                     decode_ctx=(block_tables_tensor, lengths_buf, all_slots[s]),
+                    max_position=max_pos_final,
                 )
                 sampled = _sample_next_token(logits[:, -1, :], params)
                 out_buf[:, s] = sampled
@@ -317,7 +325,10 @@ def generate(
 
             input_ids = torch.cat([next_tokens[i] for i in active]).unsqueeze(1)
             positions = torch.tensor([tables[i].length for i in active], device=device).unsqueeze(1)
-            logits = model(input_ids, positions, "decode", pool, step_tables, last_only=True)
+            logits = model(
+                input_ids, positions, "decode", pool, step_tables, last_only=True,
+                max_position=max(tables[i].length for i in active) + 1,
+            )
             for table in step_tables:
                 table.length += 1
 
